@@ -3,6 +3,8 @@
 
 #include "nc_kernels.cuh"
 
+#include <mma.h>
+
 #include <cmath>
 
 namespace strata::muse_glimmer {
@@ -107,7 +109,10 @@ __global__ void k_head_norm_rope(const float* x, const float* w, float eps, int 
         y = (i & 1) ? fmaf(x0, sn, x1 * cs) : fmaf(-x1, sn, x0 * cs);
     }
     if (out_f32 != nullptr) out_f32[off + i] = y;
-    if (out_h != nullptr) out_h[(size_t)((pos0 + m) % cap) * H * D + (size_t)(blockIdx.x % H) * D + i] = __float2half(y);
+    if (out_h != nullptr) {
+        const size_t slot = cap > 0 ? (size_t)((pos0 + m) % cap) : (size_t)m;  // cap 0: a plain [M][H][D] buffer
+        out_h[slot * H * D + (size_t)(blockIdx.x % H) * D + i] = __float2half(y);
+    }
 }
 
 // Row m of x [M][N] goes to cache slot (pos0 + m) % cap.
@@ -168,6 +173,162 @@ __global__ void k_attn_out(const float* scores, const __half* vc, float* out, in
         if (++slot == cap) slot = 0;
     }
     out[(size_t)blockIdx.x * D + d] = acc * inv;
+}
+
+// ---- tensor-core attention ---------------------------------------------------------------------------------
+// One warp takes one (row, key/value head, split): the 16 query heads that share the key/value head against a run
+// of 16-key tiles, with a running softmax, so no score matrix is ever written out. Per tile:
+//   scores  S[16 heads][16 keys] = Q[16 heads][D] . K[16 keys][D]^T      (ND = D / 16 tensor-core products)
+//   softmax per head against the running maximum, the accumulated output rescaled when the maximum grows
+//   output  O[16 heads][D]      += P[16 heads][16 keys] . V[16 keys][D]  (ND products)
+// Tiles start at multiples of 16 positions and the ring capacities are multiples of 16, so a tile is always 16
+// consecutive cache slots. Keys of a boundary tile outside the row's range are masked after the product; the
+// caches hold only finite values (zeroed at allocation), so a masked key adds exactly nothing.
+// A split's result is its unnormalised output, maximum and sum per head; k_attn_tc_merge joins the splits.
+constexpr float kMgNegBig = -1.0e30f;  // stands in for minus infinity: exp(kMgNegBig - x) is exactly 0
+constexpr int kMgSplitMax = 128;
+
+// Splits a row's tiles are cut into when the batch is small (decode, verify): from the row's own tile count
+// alone, so a row gives the same bits whatever batch it is in.
+__host__ __device__ inline int mg_row_splits(long long n_tiles) {
+    const long long s = n_tiles / 4;
+    return s < 1 ? 1 : (s > kMgSplitMax ? kMgSplitMax : (int)s);
+}
+
+template <int ND>
+__global__ void __launch_bounds__(128) k_attn_tc(const __half* __restrict__ q, const __half* __restrict__ kc,
+                                                 const __half* __restrict__ vc, float* __restrict__ part,
+                                                 int M, int H, int HKV, long long pos0, int window, int cap,
+                                                 int splits, int adaptive, float scale) {
+    using namespace nvcuda;
+    constexpr int D = ND * 16;
+    constexpr int PS = 16 * D + 32;
+    __shared__ __align__(32) float s_s[4][256];
+    __shared__ __align__(32) __half s_p[4][256];
+    __shared__ __align__(32) float s_rows[256];
+    __shared__ float s_alpha[4][16];
+    s_rows[threadIdx.x] = (float)(threadIdx.x >> 4);
+    s_rows[threadIdx.x + 128] = (float)((threadIdx.x + 128) >> 4);
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const long long item = (long long)blockIdx.x * 4 + warp;
+    if (item >= (long long)M * HKV * splits) return;
+    const int sp = (int)(item % splits);
+    const int mg = (int)(item / splits);
+    const int g = mg % HKV, m = mg / HKV;
+    const long long p = pos0 + m;
+    const long long j0 = window > 0 ? (p - window + 1 > 0 ? p - window + 1 : 0) : 0;
+    const long long t0 = j0 >> 4, nt = (p >> 4) - t0 + 1;
+    const int row_splits = adaptive ? mg_row_splits(nt) : 1;
+    long long ta = 0, tb = 0;
+    if (sp < row_splits) {
+        ta = t0 + (long long)sp * nt / row_splits;
+        tb = t0 + (long long)(sp + 1) * nt / row_splits;
+    }
+
+    // which head (row) each element of an accumulator fragment belongs to, read back from a matrix of row numbers
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> rowf;
+    wmma::load_matrix_sync(rowf, s_rows, 16, wmma::mem_row_major);
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qa[ND];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o[ND];
+    const __half* qp = q + ((size_t)m * H + (size_t)g * 16) * D;
+    #pragma unroll
+    for (int d = 0; d < ND; ++d) {
+        wmma::load_matrix_sync(qa[d], qp + d * 16, D);
+        wmma::fill_fragment(o[d], 0.0f);
+    }
+
+    const int h = lane & 15, c0 = (lane >> 4) * 8;
+    const size_t ldm = (size_t)HKV * D;
+    float m_run = kMgNegBig, l_run = 0.0f;
+    for (long long t = ta; t < tb; ++t) {
+        const long long tile_pos = t << 4;
+        const size_t off = ((size_t)(tile_pos % cap) * HKV + g) * D;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> sc;
+        wmma::fill_fragment(sc, 0.0f);
+        #pragma unroll
+        for (int d = 0; d < ND; ++d) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kb;
+            wmma::load_matrix_sync(kb, kc + off + d * 16, ldm);
+            wmma::mma_sync(sc, qa[d], kb, sc);
+        }
+        wmma::store_matrix_sync(s_s[warp], sc, 16, wmma::mem_row_major);
+        __syncwarp();
+
+        float sv[8];
+        float tmax = kMgNegBig;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const long long pos = tile_pos + c0 + c;
+            sv[c] = (pos >= j0 && pos <= p) ? s_s[warp][h * 16 + c0 + c] * scale : kMgNegBig;
+            tmax = fmaxf(tmax, sv[c]);
+        }
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 16));
+        const float m_new = fmaxf(m_run, tmax);
+        const float alpha = __expf(m_run - m_new);
+        float sum = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const __half ph = __float2half(__expf(sv[c] - m_new));
+            s_p[warp][h * 16 + c0 + c] = ph;
+            sum += __half2float(ph);
+        }
+        sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+        l_run = l_run * alpha + sum;
+        if (lane < 16) s_alpha[warp][h] = alpha;
+        const bool grew = __any_sync(0xffffffffu, m_new > m_run) != 0;
+        m_run = m_new;
+        __syncwarp();
+
+        if (grew) {
+            float a8[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) a8[i] = s_alpha[warp][(int)rowf.x[i]];
+            #pragma unroll
+            for (int d = 0; d < ND; ++d) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) o[d].x[i] *= a8[i];
+            }
+        }
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pa;
+        wmma::load_matrix_sync(pa, s_p[warp], 16);
+        #pragma unroll
+        for (int d = 0; d < ND; ++d) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vb;
+            wmma::load_matrix_sync(vb, vc + off + d * 16, ldm);
+            wmma::mma_sync(o[d], pa, vb, o[d]);
+        }
+    }
+
+    float* out = part + (size_t)item * PS;
+    #pragma unroll
+    for (int d = 0; d < ND; ++d) wmma::store_matrix_sync(out + d * 16, o[d], D, wmma::mem_row_major);
+    if (lane < 16) {
+        out[16 * D + h] = m_run;
+        out[16 * D + 16 + h] = l_run;
+    }
+}
+
+// One block per (row, query head), D threads: join the splits and normalise.
+__global__ void k_attn_tc_merge(const float* __restrict__ part, float* __restrict__ out, int H, int HKV, int D,
+                                int splits) {
+    const int PS = 16 * D + 32;
+    const int m = blockIdx.x / H, hq = blockIdx.x % H;
+    const int g = hq >> 4, h = hq & 15;
+    const float* base = part + ((size_t)m * HKV + g) * (size_t)splits * PS;
+    float mx = kMgNegBig;
+    for (int sidx = 0; sidx < splits; ++sidx) mx = fmaxf(mx, base[(size_t)sidx * PS + 16 * D + h]);
+    float l = 0.0f, acc = 0.0f;
+    const int d = threadIdx.x;
+    for (int sidx = 0; sidx < splits; ++sidx) {
+        const float* ps = base + (size_t)sidx * PS;
+        const float w = __expf(ps[16 * D + h] - mx);
+        l = fmaf(ps[16 * D + 16 + h], w, l);
+        acc = fmaf(ps[h * D + d], w, acc);
+    }
+    out[(size_t)blockIdx.x * D + d] = acc / l;
 }
 
 __global__ void k_gate_bf16(const float* a, const float* g, __nv_bfloat16* out, long long n) {
@@ -285,8 +446,7 @@ void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, flo
 
 void mg_head_norm_rope(const float* x, const float* w, float eps, bool rope, float base, int64_t pos0,
                        float* out_f32, __half* out_h, int cap, int M, int H, int D, cudaStream_t s) {
-    k_head_norm_rope<<<M * H, D, 0, s>>>(x, w, eps, rope ? 1 : 0, base, (long long)pos0, out_f32, out_h, H, D,
-                                         cap > 0 ? cap : 1);
+    k_head_norm_rope<<<M * H, D, 0, s>>>(x, w, eps, rope ? 1 : 0, base, (long long)pos0, out_f32, out_h, H, D, cap);
 }
 
 void mg_store_half(const float* x, __half* dst, int64_t pos0, int cap, int M, int N, cudaStream_t s) {
@@ -300,6 +460,30 @@ void mg_attention(const float* q, const __half* kc, const __half* vc, int cap, f
     const int max_keys = (int)(window > 0 ? (last + 1 < window ? last + 1 : window) : last + 1);
     k_attn_scores<<<M * H, 256, 0, s>>>(q, kc, scores, H, HKV, D, (long long)pos0, window, max_keys, scale, cap);
     k_attn_out<<<M * H, D, 0, s>>>(scores, vc, out, H, HKV, D, (long long)pos0, window, max_keys, cap);
+}
+
+bool mg_attention_tc_ok(int H, int HKV, int D) { return H == HKV * 16 && (D == 128 || D == 32); }
+
+size_t mg_attention_tc_scratch(int M, int HKV, int D) {
+    const size_t items = (size_t)M * HKV * (M <= kMgAdaptiveRows ? kMgSplitMax : 1);
+    return items * (size_t)(16 * D + 32);
+}
+
+void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int cap, float* out, float* part,
+                     int M, int H, int HKV, int D, int64_t pos0, int window, float scale, cudaStream_t s) {
+    const int adaptive = M <= kMgAdaptiveRows ? 1 : 0;
+    int splits = 1;
+    if (adaptive) {
+        // the last row has the most tiles; every row cuts its own tiles by its own count and leaves the rest empty
+        const long long p = pos0 + M - 1;
+        const long long j0 = window > 0 ? (p - window + 1 > 0 ? p - window + 1 : 0) : 0;
+        splits = mg_row_splits((p >> 4) - (j0 >> 4) + 1);
+    }
+    const long long items = (long long)M * HKV * splits;
+    const unsigned blocks = (unsigned)((items + 3) / 4);
+    if (D == 128) k_attn_tc<8><<<blocks, 128, 0, s>>>(q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale);
+    else k_attn_tc<2><<<blocks, 128, 0, s>>>(q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale);
+    k_attn_tc_merge<<<M * H, D, 0, s>>>(part, out, H, HKV, D, splits);
 }
 
 void mg_gate_bf16(const float* a, const float* g, __nv_bfloat16* out, int64_t n, cudaStream_t s) {

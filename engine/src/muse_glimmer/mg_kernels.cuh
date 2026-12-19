@@ -19,7 +19,7 @@ void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, flo
 
 /// Per-head RMS norm with weight w [D], then RoPE (interleaved pairs, theta_j = pos * base^(-2j/D)) when rope.
 /// x [M][H][D]; row m sits at position pos0 + m. Writes float to out_f32 [M][H][D] and/or half to the cache
-/// out_h at slot (pos0 + m) % cap; either may be null.
+/// out_h at slot (pos0 + m) % cap (cap 0: out_h is a plain [M][H][D] buffer); either may be null.
 ///
 /// Caches hold `cap` positions as a ring: position p lives in slot p % cap. A global layer's cap is the context
 /// length (no wrap); a sliding-window layer's is the window plus what one batch and a rollback need.
@@ -35,6 +35,16 @@ void mg_store_half(const float* x, __half* dst, int64_t pos0, int cap, int M, in
 /// out [M][H][D] float.
 void mg_attention(const float* q, const __half* kc, const __half* vc, int cap, float* out, float* scores,
                   int M, int H, int HKV, int D, int64_t pos0, int window, float scale, cudaStream_t s);
+
+/// The same attention on tensor cores, without writing the scores out (see mg_kernels.cu). Needs 16 query heads
+/// per key/value head and a head size of 128 or 32 (mg_attention_tc_ok), ring capacities that are multiples of
+/// 16, and caches that hold only finite values. q: [M][H][D] half. part: scratch of mg_attention_tc_scratch
+/// floats. A row in a batch of at most kMgAdaptiveRows gives the same bits whatever the batch.
+bool mg_attention_tc_ok(int H, int HKV, int D);
+size_t mg_attention_tc_scratch(int M, int HKV, int D);
+void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int cap, float* out, float* part,
+                     int M, int H, int HKV, int D, int64_t pos0, int window, float scale, cudaStream_t s);
+constexpr int kMgAdaptiveRows = 16;
 
 /// out = a * sigmoid(g), as BF16 for the next linear layer. a, g [n].
 void mg_gate_bf16(const float* a, const float* g, __nv_bfloat16* out, int64_t n, cudaStream_t s);

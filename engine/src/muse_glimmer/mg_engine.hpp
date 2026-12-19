@@ -54,6 +54,16 @@ class MgEngine {
     }
     uint64_t kv_bytes() const { return kv_bytes_; }
 
+    /// Per-stage timing: when on, eval() waits for the device after every stage and adds up the time per stage
+    /// (slower overall; for finding where the time goes).
+    enum Stage { kStEmbed, kStNorm, kStLinAttn, kStHeadNorm, kStAttention, kStGate, kStLinOut, kStLinFfn, kStSwiglu,
+                 kStLinDown, kStHead, kStCount };
+    /// Use the plain reference attention kernels instead of the tensor-core ones (for tests).
+    void set_reference_attention(bool on) { attn_ref_ = on; }
+    void set_profile(bool on) { profile_ = on; for (double& t : stage_ms_) t = 0.0; }
+    const double* stage_ms() const { return stage_ms_; }
+    static const char* stage_name(int s);
+
     const MgConfig& config() const { return cfg_; }
     int64_t n_past() const { return n_past_; }
     int n_ctx() const { return n_ctx_; }
@@ -93,6 +103,9 @@ class MgEngine {
     float* x_ = nullptr;            ///< residual stream [chunk][n_embd]
     __nv_bfloat16* h_bf_ = nullptr; ///< normed input of a sub-block [chunk][n_embd]
     float* q_ = nullptr;            ///< [chunk][q_dim]
+    __half* qh_ = nullptr;          ///< queries after norm and RoPE, for the tensor-core attention
+    float* att_part_ = nullptr;     ///< its per-split results
+    bool attn_tc_ = false;          ///< the shape allows the tensor-core attention
     float* kv_ = nullptr;           ///< [chunk][kv_dim]
     float* g_ = nullptr;            ///< gate [chunk][q_dim]
     float* att_ = nullptr;          ///< [chunk][q_dim]
@@ -108,6 +121,12 @@ class MgEngine {
     uint8_t* act_scratch_ = nullptr;
     float* d_logits_ = nullptr;     ///< [kLogitRows][n_vocab]
     std::vector<float> logits_;
+
+    bool attn_ref_ = false;
+    bool profile_ = false;
+    double stage_ms_[kStCount] = {};
+    double stage_t0_ = 0.0;
+    void mark(Stage st);
 
     static constexpr int kSmallRows = 6;   ///< rows NemoChonk's quantized row kernels take in one call
     static constexpr int kLogitRows = 16;  ///< rows of logits computed per pass over the output head

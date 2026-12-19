@@ -43,6 +43,8 @@ int usage() {
         "  --stop-ids 1,2          more ids that end a reply in --serve\n"
         "  --bench                 time a prompt of --pp tokens and --tg generated tokens\n"
         "  --pp N  --tg N  --repeats N\n"
+        "  --reference-attention   use the plain attention kernels, not the tensor-core ones (for tests)\n"
+        "  --profile               with --bench: one more run that times every stage (itself slower)\n"
         "  --ctx N                 context length (default 4096)\n"
         "  --chunk N               most tokens per batch (default 2048)\n"
         "  --swa-keep N            positions the sliding-window layers keep beyond window + chunk, so a reply\n"
@@ -72,7 +74,7 @@ int argmax(const std::vector<float>& v) {
 
 int main(int argc, char** argv) {
     std::string model, tokens_arg, tokens_file, dump_logits;
-    bool info = false, bench = false, all_logits = false, serve = false;
+    bool info = false, bench = false, all_logits = false, serve = false, profile = false, ref_attn = false;
     std::string stop_ids_arg;
     int ctx = 4096, chunk = 2048, device = 0, pp = 512, tg = 64, repeats = 3, split = -1, swa_keep = 8192;
     for (int i = 1; i < argc; ++i) {
@@ -84,6 +86,8 @@ int main(int argc, char** argv) {
         else if (a == "--info") info = true;
         else if (a == "--bench") bench = true;
         else if (a == "--serve") serve = true;
+        else if (a == "--profile") profile = true;
+        else if (a == "--reference-attention") ref_attn = true;
         else if (a == "--stop-ids") ok = next(stop_ids_arg);
         else if (a == "--all-logits") all_logits = true;
         else if (a == "--tokens") ok = next(tokens_arg);
@@ -111,6 +115,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str());
         return 1;
     }
+    eng.set_reference_attention(ref_attn);
     const MgConfig& c = eng.config();
     if (info) {
         int n_swa_layers = 0;
@@ -157,6 +162,30 @@ int main(int argc, char** argv) {
             const double t2 = now_s();
             std::printf("| %d | %d | %.0f | %d | %.1f |\n", r + 1, pp, pp / (t1 - t0), tg, tg / (t2 - t1));
             std::fflush(stdout);
+        }
+        if (profile) {
+            for (int phase = 0; phase < 2; ++phase) {
+                if (phase == 0) eng.truncate(0);
+                eng.set_profile(true);
+                double total = 0.0;
+                if (phase == 0) {
+                    if (!feed(eng, toks, 0, toks.size(), true, err)) return 1;
+                } else {
+                    int32_t tok = argmax(eng.logits());
+                    for (int i = 0; i < tg; ++i) {
+                        if (!eng.eval(&tok, 1, 1, err)) return 1;
+                        tok = argmax(eng.logits());
+                    }
+                }
+                for (int s = 0; s < MgEngine::kStCount; ++s) total += eng.stage_ms()[s];
+                const int units = phase == 0 ? pp : tg;
+                std::printf("\n%s: %.2f ms per %s with per-stage waits\n", phase == 0 ? "prompt" : "decode",
+                            total / (phase == 0 ? (double)pp / eng.chunk() : (double)tg), phase == 0 ? "chunk" : "token");
+                for (int s = 0; s < MgEngine::kStCount; ++s)
+                    std::printf("  %-34s %6.1f%%  %9.3f ms per %s\n", MgEngine::stage_name(s), 100.0 * eng.stage_ms()[s] / total,
+                                eng.stage_ms()[s] / (phase == 0 ? (double)pp / eng.chunk() : (double)units), phase == 0 ? "chunk" : "token");
+                eng.set_profile(false);
+            }
         }
         return 0;
     }

@@ -3,6 +3,7 @@
 #include "mg_kernels.cuh"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -17,18 +18,35 @@ using strata::nemochonk::NcQuantType;
 namespace {
 
 template <typename T>
-bool dev_alloc(T*& p, size_t elems, std::vector<void*>& owned, std::string& err, const char* what) {
+bool dev_alloc(T*& p, size_t elems, std::vector<void*>& owned, std::string& err, const char* what, bool zero = false) {
     void* v = nullptr;
     if (cudaMalloc(&v, elems * sizeof(T)) != cudaSuccess) {
         err = std::string("out of device memory for ") + what;
         return false;
     }
+    if (zero) cudaMemset(v, 0, elems * sizeof(T));
     owned.push_back(v);
     p = static_cast<T*>(v);
     return true;
 }
 
 }  // namespace
+
+const char* MgEngine::stage_name(int s) {
+    static const char* const names[kStCount] = {"embedding", "norms", "attention q/k/v/gate matrices", "QK norm + RoPE + cache write",
+                                                 "attention", "attention gate", "attention output matrix", "FFN up + gate matrices",
+                                                 "SwiGLU", "FFN down matrix", "output head + logits to host"};
+    return s >= 0 && s < kStCount ? names[s] : "?";
+}
+
+// Charge the time since the last mark to `st` (profiling only: waits for the device).
+void MgEngine::mark(Stage st) {
+    if (!profile_) return;
+    cudaStreamSynchronize(stream_);
+    const double now = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    stage_ms_[st] += now - stage_t0_;
+    stage_t0_ = now;
+}
 
 MgEngine::~MgEngine() {
     if (cublas_ != nullptr) cublasDestroy(cublas_);
@@ -104,7 +122,10 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
     const int E = cfg_.n_embd, F = cfg_.n_ff, Q = cfg_.q_dim(), KD = cfg_.kv_dim(), D = cfg_.head_dim;
     // A windowed layer reads the window behind each row of a batch, written before it attends: window + chunk
     // positions are live at once. swa_keep more let a reply be rolled back that far without starting over.
-    swa_cap_ = (int)std::min<int64_t>(n_ctx_, (int64_t)cfg_.n_swa + chunk_ + std::max(0, swa_keep));
+    // Capacities are multiples of 16: the tensor-core attention reads the caches in tiles of 16 positions.
+    const int ctx_cap = (n_ctx_ + 15) / 16 * 16;
+    swa_cap_ = (int)std::min<int64_t>(ctx_cap, ((int64_t)cfg_.n_swa + chunk_ + std::max(0, swa_keep) + 15) / 16 * 16);
+    attn_tc_ = mg_attention_tc_ok(cfg_.n_head, cfg_.n_head_kv, D);
 
     {   // token embedding: kept in its file format, rows are read one token at a time
         const GgufTensorInfo* ti = g.find("token_embd.weight");
@@ -140,9 +161,10 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
         if (!load_linear(g, p + "ffn_up.weight", E, F, l.ffn_up, err)) return false;
         if (!load_linear(g, p + "ffn_gate.weight", E, F, l.ffn_gate, err)) return false;
         if (!load_linear(g, p + "ffn_down.weight", F, E, l.ffn_down, err)) return false;
-        l.cap = cfg_.is_swa[(size_t)il] != 0 ? swa_cap_ : n_ctx_;
-        if (!dev_alloc(l.kc, (size_t)l.cap * KD, owned_, err, "the key cache")) return false;
-        if (!dev_alloc(l.vc, (size_t)l.cap * KD, owned_, err, "the value cache")) return false;
+        l.cap = cfg_.is_swa[(size_t)il] != 0 ? swa_cap_ : ctx_cap;
+        // zeroed: a masked key of a boundary tile must multiply a finite value
+        if (!dev_alloc(l.kc, (size_t)l.cap * KD, owned_, err, "the key cache", true)) return false;
+        if (!dev_alloc(l.vc, (size_t)l.cap * KD, owned_, err, "the value cache", true)) return false;
         kv_bytes_ += (uint64_t)2 * l.cap * KD * sizeof(__half);
     }
 
@@ -152,6 +174,12 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
     if (!dev_alloc(h_bf_, C * E, owned_, err, "work buffers")) return false;
     if (!dev_alloc(q_, C * Q, owned_, err, "work buffers")) return false;
     if (!dev_alloc(kv_, C * KD, owned_, err, "work buffers")) return false;
+    if (attn_tc_) {
+        if (!dev_alloc(qh_, C * Q, owned_, err, "work buffers")) return false;
+        const size_t part = std::max(mg_attention_tc_scratch(chunk_, cfg_.n_head_kv, D),
+                                     mg_attention_tc_scratch(std::min(chunk_, kMgAdaptiveRows), cfg_.n_head_kv, D));
+        if (!dev_alloc(att_part_, part, owned_, err, "the attention scratch")) return false;
+    }
     if (!dev_alloc(g_, C * Q, owned_, err, "work buffers")) return false;
     if (!dev_alloc(att_, C * Q, owned_, err, "work buffers")) return false;
     if (!dev_alloc(att_bf_, C * Q, owned_, err, "work buffers")) return false;
@@ -204,11 +232,17 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
     const int E = cfg_.n_embd, F = cfg_.n_ff, Q = cfg_.q_dim(), KD = cfg_.kv_dim(), D = cfg_.head_dim;
     const int H = cfg_.n_head, HKV = cfg_.n_head_kv;
     const float att_scale = 1.0f / std::sqrt((float)D);
+    const bool tc = attn_tc_ && !attn_ref_;
     cudaStream_t s = stream_;
 
+    if (profile_) {
+        cudaStreamSynchronize(s);
+        stage_t0_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     cudaMemcpyAsync(d_toks_, toks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     mg_embed(tok_embd_, tok_embd_q8_, d_toks_, o_, n, E, s);
     mg_rmsnorm(o_, nullptr, cfg_.rms_eps, nullptr, x_, nullptr, n, E, s);
+    mark(kStEmbed);
 
     for (int il = 0; il < cfg_.n_layer; ++il) {
         const MgLayer& l = layers_[(size_t)il];
@@ -216,16 +250,24 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
 
         // attention
         mg_rmsnorm(x_, l.attn_norm, cfg_.rms_eps, nullptr, nullptr, h_bf_, n, E, s);
+        mark(kStNorm);
         linear(h_bf_, l.wq, q_, n);
         linear(h_bf_, l.wgate, g_, n);
-        mg_head_norm_rope(q_, l.q_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, q_, nullptr, 0, n, H, D, s);
+        mark(kStLinAttn);
+        mg_head_norm_rope(q_, l.q_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, tc ? nullptr : q_, tc ? qh_ : nullptr, 0, n, H, D, s);
+        mark(kStHeadNorm);
         linear(h_bf_, l.wk, kv_, n);
+        mark(kStLinAttn);
         mg_head_norm_rope(kv_, l.k_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, nullptr, l.kc, l.cap, n, HKV, D, s);
+        mark(kStHeadNorm);
         linear(h_bf_, l.wv, kv_, n);
+        mark(kStLinAttn);
         mg_store_half(kv_, l.vc, n_past_, l.cap, n, KD, s);
+        mark(kStHeadNorm);
 
         const int window = swa ? cfg_.n_swa : 0;
-        for (int r0 = 0; r0 < n;) {
+        if (tc) mg_attention_tc(qh_, l.kc, l.vc, l.cap, att_, att_part_, n, H, HKV, D, n_past_, window, att_scale, s);
+        for (int r0 = tc ? n : 0; r0 < n;) {
             // rows r0.. as long as their score rows fit the scratch
             const int64_t last_all = n_past_ + n - 1;
             const size_t keys = (size_t)(window > 0 ? std::min<int64_t>(last_all + 1, window) : last_all + 1);
@@ -235,17 +277,25 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
                          n_past_ + r0, window, att_scale, s);
             r0 += rows;
         }
+        mark(kStAttention);
         mg_gate_bf16(att_, g_, att_bf_, (int64_t)n * Q, s);
+        mark(kStGate);
         linear(att_bf_, l.wo, o_, n);
+        mark(kStLinOut);
         mg_rmsnorm(o_, l.post_attn_norm, cfg_.post_eps, x_, x_, nullptr, n, E, s);
 
         // feed-forward
         mg_rmsnorm(x_, l.ffn_norm, cfg_.rms_eps, nullptr, nullptr, h_bf_, n, E, s);
+        mark(kStNorm);
         linear(h_bf_, l.ffn_up, up_, n);
         linear(h_bf_, l.ffn_gate, gate_, n);
+        mark(kStLinFfn);
         mg_swiglu_bf16(gate_, up_, ff_bf_, (int64_t)n * F, s);
+        mark(kStSwiglu);
         linear(ff_bf_, l.ffn_down, o_, n);
+        mark(kStLinDown);
         mg_rmsnorm(o_, l.post_ffn_norm, cfg_.post_eps, x_, x_, nullptr, n, E, s);
+        mark(kStNorm);
     }
 
     logits_.clear();
@@ -263,6 +313,7 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
             cudaStreamSynchronize(s);
         }
     }
+    mark(kStHead);
     if (cudaStreamSynchronize(s) != cudaSuccess) {
         err = "a device error occurred during eval";
         return false;
