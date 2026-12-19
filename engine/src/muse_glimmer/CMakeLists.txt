@@ -69,6 +69,17 @@ target_include_directories(muse_glimmer_core PUBLIC
 )
 target_link_libraries(muse_glimmer_core PUBLIC CUDA::cudart CUDA::cublas Threads::Threads)
 
+# Speculative decoding uses the main engine's DFlash2 drafter (strata::core::Dflash2Drafter), so it is only there
+# when this directory is built as part of the Strata engine (-DSTRATA_BUILD_MUSE_GLIMMER=ON on a GPU build).
+target_sources(muse_glimmer_core PRIVATE mg_draft.cpp)
+if(TARGET strata_engine AND TARGET strata_kernels)
+  target_compile_definitions(muse_glimmer_core PUBLIC MG_HAVE_DFLASH2=1)
+  target_link_libraries(muse_glimmer_core PUBLIC strata_engine strata_kernels)
+  message(STATUS "Muse-Glimmer: DFlash2 drafter enabled")
+else()
+  message(STATUS "Muse-Glimmer: no DFlash2 drafter (standalone build)")
+endif()
+
 option(MUSE_GLIMMER_PTXAS_VERBOSE "Pass --ptxas-options=-v to nvcc to inspect register usage and spills" OFF)
 target_compile_options(muse_glimmer_core PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr>

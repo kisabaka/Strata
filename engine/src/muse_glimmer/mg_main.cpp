@@ -4,6 +4,7 @@
 //   strata-muse-glimmer --model <file.gguf> --tokens 1,2,3 | --tokens-file <int32 file> [--dump-logits out.bin]
 //   strata-muse-glimmer --model <file.gguf> --bench [--pp N] [--tg N] [--repeats N]
 //   strata-muse-glimmer --serve --model <file.gguf> [--ctx N] [--chunk N]      (the line protocol of mg_serve.hpp)
+#include "mg_draft.hpp"
 #include "mg_engine.hpp"
 #include "mg_serve.hpp"
 
@@ -44,6 +45,8 @@ int usage() {
         "  --bench                 time a prompt of --pp tokens and --tg generated tokens\n"
         "  --pp N  --tg N  --repeats N\n"
         "  --reference-attention   use the plain attention kernels, not the tensor-core ones (for tests)\n"
+        "  --gen N [--gen-out FILE]  with --tokens / --tokens-file: continue the prompt greedily for N tokens\n"
+        "  --draft-pack FILE [--draft-max N]  with --gen: speculative decoding with a DFlash2 drafter pack\n"
         "  --profile               with --bench: one more run that times every stage (itself slower)\n"
         "  --ctx N                 context length (default 4096)\n"
         "  --chunk N               most tokens per batch (default 2048)\n"
@@ -73,7 +76,8 @@ int argmax(const std::vector<float>& v) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model, tokens_arg, tokens_file, dump_logits;
+    std::string model, tokens_arg, tokens_file, dump_logits, draft_pack, gen_out;
+    int gen = 0, draft_max = 7;
     bool info = false, bench = false, all_logits = false, serve = false, profile = false, ref_attn = false;
     std::string stop_ids_arg;
     int ctx = 4096, chunk = 2048, device = 0, pp = 512, tg = 64, repeats = 3, split = -1, swa_keep = 8192;
@@ -94,6 +98,10 @@ int main(int argc, char** argv) {
         else if (a == "--tokens-file") ok = next(tokens_file);
         else if (a == "--dump-logits") ok = next(dump_logits);
         else if (a == "--split") ok = nexti(split);
+        else if (a == "--gen") ok = nexti(gen);
+        else if (a == "--gen-out") ok = next(gen_out);
+        else if (a == "--draft-pack") ok = next(draft_pack);
+        else if (a == "--draft-max") ok = nexti(draft_max);
         else if (a == "--ctx") ok = nexti(ctx);
         else if (a == "--chunk") ok = nexti(chunk);
         else if (a == "--swa-keep") ok = nexti(swa_keep);
@@ -205,6 +213,56 @@ int main(int argc, char** argv) {
         }
     }
     if (toks.empty()) return usage();
+
+    if (gen > 0) {
+        // greedy continuation of the prompt, with or without the drafter: the two must give the same tokens
+        strata::muse_glimmer::MgDrafter drafter;
+        const bool draft = !draft_pack.empty();
+        if (draft && !drafter.load(eng, draft_pack, draft_max, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
+        if (draft) drafter.reset();
+        const double t0 = now_s();
+        const size_t ck = (size_t)eng.chunk();
+        for (size_t i = 0; i < toks.size();) {
+            const size_t n = std::min(ck, toks.size() - i);
+            const bool last = i + n == toks.size();
+            if (!eng.eval(toks.data() + i, (int)n, last ? 1 : 0, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
+            // the drafter looks back 2048 positions: earlier chunks are of no use to it
+            if (draft && i + n + 2048 + ck > toks.size() && !drafter.prompt_rows((int)n, (int64_t)i, last, err)) {
+                std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str());
+                return 1;
+            }
+            i += n;
+        }
+        const double t1 = now_s();
+        std::vector<int32_t> out;
+        out.push_back(argmax(eng.logits()));
+        while ((int)out.size() < gen) {
+            if (draft) {
+                const int32_t anchor = out.back();
+                if (!drafter.round(anchor, out, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
+            } else {
+                const int32_t t = out.back();
+                if (!eng.eval(&t, 1, 1, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
+                out.push_back(argmax(eng.logits()));
+            }
+        }
+        const double t2 = now_s();
+        const size_t made = out.size() - 1;  // the first token came with the prompt
+        out.resize((size_t)gen);
+        std::printf("prompt %zu tokens %.0f tok/s, decode %zu tokens %.1f tok/s\n", toks.size(), toks.size() / (t1 - t0), made, made / (t2 - t1));
+        if (draft) {
+            const auto& st = drafter.stats();
+            std::printf("drafter: %lld rounds, %.2f tokens per round, %lld of %lld drafts kept, %.2f ms draft + %.2f ms verify per round, %.0f MiB\n",
+                        (long long)st.rounds, (double)made / std::max<long long>(1, st.rounds), (long long)st.accepted, (long long)st.drafted,
+                        st.ms_draft / std::max<long long>(1, st.rounds), st.ms_verify / std::max<long long>(1, st.rounds),
+                        drafter.vram_bytes() / 1048576.0);
+        }
+        if (!gen_out.empty()) {
+            std::ofstream f(gen_out, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(out.data()), (std::streamsize)(out.size() * sizeof(int32_t)));
+        }
+        return 0;
+    }
     const size_t n_batch = split < 0 ? toks.size() : std::min<size_t>((size_t)split, toks.size());
     bool ok = n_batch == 0 || feed(eng, toks, 0, n_batch, n_batch == toks.size(), err, all_logits);
     for (size_t i = n_batch; ok && i < toks.size(); ++i) ok = eng.eval(&toks[i], 1, i + 1 == toks.size() ? 1 : 0, err);

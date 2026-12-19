@@ -57,6 +57,18 @@ class MgEngine {
     }
     uint64_t kv_bytes() const { return kv_bytes_; }
 
+    /// Feature taps for a drafter: after each eval the residual stream as it leaves every layer in `layers`
+    /// (0-based) is in taps(), row r of the eval at taps() + r * n_taps() * n_embd, one n_embd slice per layer
+    /// in the order given. Call once, after load.
+    bool set_taps(const std::vector<int>& layers, std::string& err);
+    float* taps() const { return taps_; }
+    int n_taps() const { return (int)tap_layers_.size(); }
+    /// The raw rows of the token embedding (no norm) for `n` token ids on the device -> out [n][n_embd].
+    void embed_raw(const int32_t* toks_dev, int n, float* out, cudaStream_t s) const;
+    /// The output head as stored: Q8_0 blocks, n_vocab rows of n_embd (null when the file stores it otherwise).
+    const uint8_t* head_q8() const;
+    cudaStream_t stream() const { return stream_; }
+
     /// Per-stage timing: when on, eval() waits for the device after every stage and adds up the time per stage
     /// (slower overall; for finding where the time goes).
     enum Stage { kStEmbed, kStNorm, kStLinAttn, kStHeadNorm, kStAttention, kStGate, kStLinOut, kStLinFfn, kStSwiglu,
@@ -122,6 +134,9 @@ class MgEngine {
     __nv_bfloat16* lin_scratch_ = nullptr;
     size_t lin_scratch_elems_ = 0;
     uint8_t* act_scratch_ = nullptr;
+    float* taps_ = nullptr;         ///< [chunk][n_taps][n_embd], see set_taps
+    std::vector<int> tap_layers_;
+    std::vector<int> tap_of_layer_; ///< per layer: its slot in a taps row, or -1
     float* d_logits_ = nullptr;     ///< [kLogitRows][n_vocab]
     std::vector<float> logits_;
 

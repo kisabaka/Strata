@@ -228,6 +228,28 @@ void MgEngine::linear(const __nv_bfloat16* a, const NcLinearWeight& w, float* c,
     strata::nemochonk::nc_linear_f32(cublas_, a, w, c, m, lin_scratch_, stream_, nullptr, act_scratch_, lin_scratch_elems_);
 }
 
+bool MgEngine::set_taps(const std::vector<int>& layers, std::string& err) {
+    tap_of_layer_.assign((size_t)cfg_.n_layer, -1);
+    for (size_t t = 0; t < layers.size(); ++t) {
+        if (layers[t] < 0 || layers[t] >= cfg_.n_layer || tap_of_layer_[(size_t)layers[t]] >= 0) {
+            err = "tap layer " + std::to_string(layers[t]) + " is out of range or listed twice";
+            return false;
+        }
+        tap_of_layer_[(size_t)layers[t]] = (int)t;
+    }
+    tap_layers_ = layers;
+    cudaSetDevice(device_);
+    return dev_alloc(taps_, (size_t)chunk_ * layers.size() * (size_t)cfg_.n_embd, owned_, err, "drafter taps");
+}
+
+void MgEngine::embed_raw(const int32_t* toks_dev, int n, float* out, cudaStream_t s) const {
+    mg_embed(tok_embd_, tok_embd_q8_, toks_dev, out, n, cfg_.n_embd, s);
+}
+
+const uint8_t* MgEngine::head_q8() const {
+    return head_.qtype == NcQuantType::Q8_0 ? head_.raw : nullptr;
+}
+
 // The same for rows that already are an activation image (at most kMgQ8RowsMax of them).
 void MgEngine::linear_img(const uint8_t* img, const NcLinearWeight& w, float* c, int m) {
     if (m > kSmallRows) mg_q8_0_rows_f32(w.raw, img, c, m, w.N, w.K, stream_);
@@ -328,6 +350,11 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         const bool last = il + 1 == cfg_.n_layer;
         const float* w_next = last ? (want_logits ? out_norm_ : nullptr) : layers_[(size_t)il + 1].attn_norm;
         mg_post_norm(o_, l.post_ffn_norm, cfg_.post_eps, x_, w_next, cfg_.rms_eps, hb, act, n, E, s);
+        if (taps_ != nullptr && tap_of_layer_[(size_t)il] >= 0) {
+            const size_t row = tap_layers_.size() * (size_t)E * sizeof(float);
+            cudaMemcpy2DAsync(taps_ + (size_t)tap_of_layer_[(size_t)il] * E, row, x_, (size_t)E * sizeof(float),
+                              (size_t)E * sizeof(float), (size_t)n, cudaMemcpyDeviceToDevice, s);
+        }
         mark(kStNorm);
     }
 
