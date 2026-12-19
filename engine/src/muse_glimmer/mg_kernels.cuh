@@ -39,6 +39,12 @@ void mg_gate_bf16(const float* a, const float* g, __nv_bfloat16* out, int64_t n,
 /// out = silu(gate) * up, as BF16. [n].
 void mg_swiglu_bf16(const float* gate, const float* up, __nv_bfloat16* out, int64_t n, cudaStream_t s);
 
+/// Q8_0 weights [N][K] times M activation rows (7 <= M <= 16) by int8 dot products, for the small batches a
+/// drafter's verify pass makes: the weights are read once, at close to the rate of a single row.
+/// act_img: the rows as a Q8_1 activation image (nc_quant_bf16_to_act_img). C [M][N] float.
+void mg_q8_0_rows_f32(const uint8_t* W, const uint8_t* act_img, float* C, int M, int N, int K, cudaStream_t s);
+constexpr int kMgQ8RowsMax = 16;
+
 /// logits = softcap * tanh(x * scale / softcap) (softcap 0: x * scale). In place, [n].
 void mg_logit_finish(float* x, float scale, float softcap, int64_t n, cudaStream_t s);
 

@@ -91,7 +91,8 @@ class MgEngine {
     float* d_logits_ = nullptr;     ///< [kLogitRows][n_vocab]
     std::vector<float> logits_;
 
-    static constexpr int kSmallRows = 6;  ///< rows the quantized row kernels take in one call
+    static constexpr int kSmallRows = 6;   ///< rows NemoChonk's quantized row kernels take in one call
+    static constexpr int kLogitRows = 16;  ///< rows of logits computed per pass over the output head
 };
 
 }  // namespace strata::muse_glimmer

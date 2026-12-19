@@ -35,6 +35,7 @@ int usage() {
         "  --tokens 1,2,3          token ids to run\n"
         "  --tokens-file <file>    token ids as raw little-endian int32\n"
         "  --dump-logits <file>    write the last row's logits as raw float32\n"
+        "  --all-logits            ask for logits of every row (the dump still holds the last one)\n"
         "  --split N               feed the first N tokens as one batch, the rest one at a time (default: all at once)\n"
         "  --bench                 time a prompt of --pp tokens and --tg generated tokens\n"
         "  --pp N  --tg N  --repeats N\n"
@@ -45,12 +46,13 @@ int usage() {
     return 2;
 }
 
-bool feed(MgEngine& e, const std::vector<int32_t>& toks, size_t from, size_t to, bool want_logits, std::string& err) {
+bool feed(MgEngine& e, const std::vector<int32_t>& toks, size_t from, size_t to, bool want_logits, std::string& err,
+          bool all_rows = false) {
     const size_t chunk = (size_t)e.chunk();
     for (size_t i = from; i < to;) {
         const size_t n = std::min(chunk, to - i);
         const bool last = i + n == to;
-        if (!e.eval(toks.data() + i, (int)n, last && want_logits ? 1 : 0, err)) return false;
+        if (!e.eval(toks.data() + i, (int)n, all_rows ? (int)n : (last && want_logits ? 1 : 0), err)) return false;
         i += n;
     }
     return true;
@@ -64,7 +66,7 @@ int argmax(const std::vector<float>& v) {
 
 int main(int argc, char** argv) {
     std::string model, tokens_arg, tokens_file, dump_logits;
-    bool info = false, bench = false;
+    bool info = false, bench = false, all_logits = false;
     int ctx = 4096, chunk = 2048, device = 0, pp = 512, tg = 64, repeats = 3, split = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -74,6 +76,7 @@ int main(int argc, char** argv) {
         if (a == "--model" || a == "-m") ok = next(model);
         else if (a == "--info") info = true;
         else if (a == "--bench") bench = true;
+        else if (a == "--all-logits") all_logits = true;
         else if (a == "--tokens") ok = next(tokens_arg);
         else if (a == "--tokens-file") ok = next(tokens_file);
         else if (a == "--dump-logits") ok = next(dump_logits);
@@ -152,10 +155,10 @@ int main(int argc, char** argv) {
     }
     if (toks.empty()) return usage();
     const size_t n_batch = split < 0 ? toks.size() : std::min<size_t>((size_t)split, toks.size());
-    bool ok = n_batch == 0 || feed(eng, toks, 0, n_batch, n_batch == toks.size(), err);
+    bool ok = n_batch == 0 || feed(eng, toks, 0, n_batch, n_batch == toks.size(), err, all_logits);
     for (size_t i = n_batch; ok && i < toks.size(); ++i) ok = eng.eval(&toks[i], 1, i + 1 == toks.size() ? 1 : 0, err);
     if (!ok) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
-    const std::vector<float>& lg = eng.logits();
+    const std::vector<float> lg(eng.logits().end() - c.n_vocab, eng.logits().end());
     const int top = argmax(lg);
     std::printf("tokens %zu  top-1 %d  logit %.6f\n", toks.size(), top, lg[(size_t)top]);
     if (!dump_logits.empty()) {

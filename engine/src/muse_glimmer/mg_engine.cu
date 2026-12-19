@@ -167,11 +167,17 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, s
     if (!dev_alloc(lin_scratch_, lin_scratch_elems_, owned_, err, "the dequantize scratch")) return false;
     if (!dev_alloc(act_scratch_, strata::nemochonk::nc_act_img_col_bytes(std::max(F, std::max(E, Q))) * 16, owned_, err,
                    "the activation scratch")) return false;
-    if (!dev_alloc(d_logits_, (size_t)kSmallRows * cfg_.n_vocab, owned_, err, "the logits")) return false;
+    if (!dev_alloc(d_logits_, (size_t)kLogitRows * cfg_.n_vocab, owned_, err, "the logits")) return false;
     return true;
 }
 
 void MgEngine::linear(const __nv_bfloat16* a, const NcLinearWeight& w, float* c, int m) {
+    if (m > kSmallRows && m <= kMgQ8RowsMax && w.qtype == NcQuantType::Q8_0) {
+        // verify-sized batches: int8 rows, the weights are read once (the general path would dequantize the matrix)
+        strata::nemochonk::nc_quant_bf16_to_act_img(a, act_scratch_, m, w.K, stream_);
+        mg_q8_0_rows_f32(w.raw, act_scratch_, c, m, w.N, w.K, stream_);
+        return;
+    }
     strata::nemochonk::nc_linear_f32(cublas_, a, w, c, m, lin_scratch_, stream_, nullptr, act_scratch_, lin_scratch_elems_);
 }
 
@@ -243,8 +249,8 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         const int first = n - rows;
         mg_rmsnorm(x_, out_norm_, cfg_.rms_eps, nullptr, nullptr, h_bf_, n, E, s);
         logits_.resize((size_t)rows * cfg_.n_vocab);
-        for (int r = 0; r < rows; r += kSmallRows) {
-            const int m = std::min(kSmallRows, rows - r);
+        for (int r = 0; r < rows; r += kLogitRows) {
+            const int m = std::min(kLogitRows, rows - r);
             linear(h_bf_ + (size_t)(first + r) * E, head_, d_logits_, m);
             mg_logit_finish(d_logits_, cfg_.logit_scale, cfg_.softcap, (int64_t)m * cfg_.n_vocab, s);
             cudaMemcpyAsync(logits_.data() + (size_t)r * cfg_.n_vocab, d_logits_, (size_t)m * cfg_.n_vocab * sizeof(float),

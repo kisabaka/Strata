@@ -1,6 +1,8 @@
 // mg_kernels.cu - see mg_kernels.cuh.
 #include "mg_kernels.cuh"
 
+#include "nc_kernels.cuh"
+
 #include <cmath>
 
 namespace strata::muse_glimmer {
@@ -180,6 +182,84 @@ __global__ void k_logit_finish(float* x, float scale, float softcap, long long n
     }
 }
 
+// A Q8_0 block is 34 bytes (fp16 scale, 32 int8), so its words sit on 2-byte boundaries.
+__device__ __forceinline__ int ld_i32_a2(const uint8_t* p) {
+    const unsigned short* q = reinterpret_cast<const unsigned short*>(p);
+    return (int)((unsigned)__ldg(q) | ((unsigned)__ldg(q + 1) << 16));
+}
+
+// One warp takes WR weight rows; a lane takes half a block (16 weights) of 16 blocks per step and multiplies it
+// with the same half block of each of the NC activation rows.
+template <int NC, int WR>
+__global__ void __launch_bounds__(128) k_q8_0_rows(const uint8_t* __restrict__ W, const uint8_t* __restrict__ act,
+                                                   float* __restrict__ C, int M, int N, int K, size_t cs) {
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * WR;
+    if (row0 >= N) return;
+    const int nb = K >> 5;
+    const size_t rb = (size_t)nb * 34u;
+    const int bl = lane >> 1, hf = lane & 1;
+    float acc[WR][NC];
+    #pragma unroll
+    for (int r = 0; r < WR; ++r) {
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
+    }
+    #pragma unroll 1
+    for (int b0 = 0; b0 < nb; b0 += 16) {
+        const int b = b0 + bl;
+        if (b < nb) {
+            int w[WR][4];
+            float dw[WR];
+            #pragma unroll
+            for (int r = 0; r < WR; ++r) {
+                const int rr = row0 + r < N ? row0 + r : N - 1;
+                const uint8_t* p = W + (size_t)rr * rb + (size_t)34 * b;
+                dw[r] = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(p))));
+                const uint8_t* q = p + 2 + 16 * hf;
+                w[r][0] = ld_i32_a2(q);
+                w[r][1] = ld_i32_a2(q + 4);
+                w[r][2] = ld_i32_a2(q + 8);
+                w[r][3] = ld_i32_a2(q + 12);
+            }
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < M) {
+                    const uint8_t* xc = act + (size_t)j * cs;
+                    const float da = __ldg(reinterpret_cast<const float*>(xc + K + 4 * b));
+                    const int4 a4 = __ldg(reinterpret_cast<const int4*>(xc + 32 * b + 16 * hf));
+                    #pragma unroll
+                    for (int r = 0; r < WR; ++r) {
+                        int sum = __dp4a(w[r][0], a4.x, 0);
+                        sum = __dp4a(w[r][1], a4.y, sum);
+                        sum = __dp4a(w[r][2], a4.z, sum);
+                        sum = __dp4a(w[r][3], a4.w, sum);
+                        acc[r][j] = fmaf((float)sum, dw[r] * da, acc[r][j]);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < WR; ++r) {
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < M) {
+                float v = acc[r][j];
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (lane == 0 && row0 + r < N) C[(size_t)j * N + row0 + r] = v;
+            }
+        }
+    }
+}
+
+template <int NC, int WR>
+void launch_q8_0_rows(const uint8_t* W, const uint8_t* act, float* C, int M, int N, int K, cudaStream_t s) {
+    k_q8_0_rows<NC, WR><<<(unsigned)((N + 4 * WR - 1) / (4 * WR)), 128, 0, s>>>(
+        W, act, C, M, N, K, strata::nemochonk::nc_act_img_col_bytes(K));
+}
+
 inline unsigned grid_for(long long n, int bs) { return (unsigned)((n + bs - 1) / bs); }
 
 }  // namespace
@@ -218,6 +298,15 @@ void mg_gate_bf16(const float* a, const float* g, __nv_bfloat16* out, int64_t n,
 
 void mg_swiglu_bf16(const float* gate, const float* up, __nv_bfloat16* out, int64_t n, cudaStream_t s) {
     k_swiglu_bf16<<<grid_for(n, 256), 256, 0, s>>>(gate, up, out, (long long)n);
+}
+
+void mg_q8_0_rows_f32(const uint8_t* W, const uint8_t* act_img, float* C, int M, int N, int K, cudaStream_t s) {
+    // Two weight rows per warp pay off while the activation image is small; measured on sm_120 (RTX PRO 5000):
+    // K 6656: 1 row 1069 / 876 / 661 GB/s at 8 / 12 / 16 rows, 2 rows 1093 / 941 / 683; K 19968: 1 row is faster.
+    const bool two = K <= 8192;
+    if (M <= 8) { if (two) launch_q8_0_rows<8, 2>(W, act_img, C, M, N, K, s); else launch_q8_0_rows<8, 1>(W, act_img, C, M, N, K, s); }
+    else if (M <= 12) { if (two) launch_q8_0_rows<12, 2>(W, act_img, C, M, N, K, s); else launch_q8_0_rows<12, 1>(W, act_img, C, M, N, K, s); }
+    else { if (two) launch_q8_0_rows<16, 2>(W, act_img, C, M, N, K, s); else launch_q8_0_rows<16, 1>(W, act_img, C, M, N, K, s); }
 }
 
 void mg_logit_finish(float* x, float scale, float softcap, int64_t n, cudaStream_t s) {
