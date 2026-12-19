@@ -219,6 +219,7 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
     if (!dev_alloc(lin_scratch_, lin_scratch_elems_, owned_, err, "the dequantize scratch")) return false;
     if (!dev_alloc(act_scratch_, strata::nemochonk::nc_act_img_col_bytes(std::max(F, std::max(E, Q))) * 16, owned_, err,
                    "the activation scratch")) return false;
+    if (!dev_alloc(d_best_, (size_t)kLogitRows, owned_, err, "work buffers")) return false;
     // tree batches: the tables, a row's own key tiles, and the layers' caches as one table
     if (!dev_alloc(d_tree_, (size_t)(16 + 256 + 16), owned_, err, "tree tables")) return false;
     if (!dev_alloc(tree_k_, (size_t)16 * 32 * KD, owned_, err, "tree key tiles")) return false;
@@ -456,18 +457,25 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
     }
 
     logits_.clear();
+    best_.clear();
     if (want_logits) {
         const int rows = std::min(logits_rows, n);
         const int first = n - rows;
-        logits_.resize((size_t)rows * cfg_.n_vocab);
+        if (best_only_) best_.resize((size_t)rows);
+        else logits_.resize((size_t)rows * cfg_.n_vocab);
         const size_t cs = mg_act_col_bytes(E);
         for (int r = 0; r < rows; r += kLogitRows) {
             const int m = std::min(kLogitRows, rows - r);
             if (img) linear_img(act_scratch_ + (size_t)(first + r) * cs, head_, d_logits_, m);
             else linear(h_bf_ + (size_t)(first + r) * E, head_, d_logits_, m);
             mg_logit_finish(d_logits_, cfg_.logit_scale, cfg_.softcap, (int64_t)m * cfg_.n_vocab, s);
-            cudaMemcpyAsync(logits_.data() + (size_t)r * cfg_.n_vocab, d_logits_, (size_t)m * cfg_.n_vocab * sizeof(float),
-                            cudaMemcpyDeviceToHost, s);
+            if (best_only_) {
+                mg_argmax_rows(d_logits_, m, cfg_.n_vocab, d_best_, s);
+                cudaMemcpyAsync(best_.data() + r, d_best_, (size_t)m * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+            } else {
+                cudaMemcpyAsync(logits_.data() + (size_t)r * cfg_.n_vocab, d_logits_, (size_t)m * cfg_.n_vocab * sizeof(float),
+                                cudaMemcpyDeviceToHost, s);
+            }
             cudaStreamSynchronize(s);
         }
     }

@@ -102,7 +102,6 @@ bool MgDrafter::prompt_rows(int n, int64_t pos0, bool last, std::string& err) {
 bool MgDrafter::round(int32_t anchor, std::vector<int32_t>& out, std::string& err) {
     Impl& s = *p_;
     MgEngine& eng = *s.eng;
-    const int V = eng.config().n_vocab;
     if (s.pend_n < 1) {
         err = "drafter: round() before the prompt's last rows";
         return false;
@@ -130,10 +129,12 @@ bool MgDrafter::round(int32_t anchor, std::vector<int32_t>& out, std::string& er
             tt[u] = plan.tok[u];
         }
         tt[0] = anchor;
-        if (!eng.eval(tt, T, T, err, &tr)) return false;
-        const float* tl = eng.logits().data();
+        eng.set_best_only(true);
+        const bool ok = eng.eval(tt, T, T, err, &tr);
+        eng.set_best_only(false);
+        if (!ok) return false;
         int32_t ver[MgTree::kMaxRows], path[MgTree::kMaxRows], emitted[MgTree::kMaxRows];
-        for (int u = 0; u < T; ++u) ver[u] = (int32_t)mg_argmax(tl + (size_t)u * V, V);
+        for (int u = 0; u < T; ++u) ver[u] = eng.best()[(size_t)u];
         // row u's logits give the token after node u; the walk follows the children that match
         const int a = strata::spec::walk_tree16_greedy(plan, T, ver, path, emitted);
         for (int i = 0; i <= a; ++i) out.push_back(emitted[i]);
@@ -149,14 +150,17 @@ bool MgDrafter::round(int32_t anchor, std::vector<int32_t>& out, std::string& er
     }
     toks[0] = anchor;
     const int m = s.max_drafts;
-    if (!eng.eval(toks, m + 1, m + 1, err)) return false;
-    const float* lg = eng.logits().data();
+    eng.set_best_only(true);
+    const bool ok = eng.eval(toks, m + 1, m + 1, err);
+    eng.set_best_only(false);
+    if (!ok) return false;
+    const std::vector<int32_t>& best = eng.best();
     int k = 0;
-    int32_t next = (int32_t)mg_argmax(lg, V);
+    int32_t next = best[0];
     out.push_back(next);
     while (k < m && toks[k + 1] == next) {
         ++k;
-        next = (int32_t)mg_argmax(lg + (size_t)k * V, V);
+        next = best[(size_t)k];
         out.push_back(next);
     }
     eng.truncate(P + k + 1);  // the anchor and the k drafts kept

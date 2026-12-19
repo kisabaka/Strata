@@ -166,10 +166,12 @@ int main(int argc, char** argv) {
             if (!feed(eng, toks, 0, toks.size(), true, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
             const double t1 = now_s();
             int32_t tok = argmax(eng.logits());
+            eng.set_best_only(true);
             for (int i = 0; i < tg; ++i) {
                 if (!eng.eval(&tok, 1, 1, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
-                tok = argmax(eng.logits());
+                tok = eng.best()[0];
             }
+            eng.set_best_only(false);
             const double t2 = now_s();
             std::printf("| %d | %d | %.0f | %d | %.1f |\n", r + 1, pp, pp / (t1 - t0), tg, tg / (t2 - t1));
             std::fflush(stdout);
@@ -183,10 +185,12 @@ int main(int argc, char** argv) {
                     if (!feed(eng, toks, 0, toks.size(), true, err)) return 1;
                 } else {
                     int32_t tok = argmax(eng.logits());
+                    eng.set_best_only(true);
                     for (int i = 0; i < tg; ++i) {
                         if (!eng.eval(&tok, 1, 1, err)) return 1;
-                        tok = argmax(eng.logits());
+                        tok = eng.best()[0];
                     }
+                    eng.set_best_only(false);
                 }
                 for (int s = 0; s < MgEngine::kStCount; ++s) total += eng.stage_ms()[s];
                 const int units = phase == 0 ? pp : tg;
@@ -246,8 +250,10 @@ int main(int argc, char** argv) {
                 if (!drafter.round(anchor, out, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
             } else {
                 const int32_t t = out.back();
+                eng.set_best_only(true);  // the best token of the row, found on the device
                 if (!eng.eval(&t, 1, 1, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
-                out.push_back(argmax(eng.logits()));
+                eng.set_best_only(false);
+                out.push_back(eng.best()[0]);
             }
         }
         const double t2 = now_s();

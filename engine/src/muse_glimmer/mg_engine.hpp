@@ -100,6 +100,10 @@ class MgEngine {
     int chunk() const { return chunk_; }
     /// The rows eval() asked for, [logits_rows][n_vocab].
     const std::vector<float>& logits() const { return logits_; }
+    /// Greedy decoding needs only each row's best token: when on, eval() finds it on the device, leaves logits()
+    /// empty and fills best() with one token per row asked for (the token a scan of that row's logits would give).
+    void set_best_only(bool on) { best_only_ = on; }
+    const std::vector<int32_t>& best() const { return best_; }
     uint64_t weight_bytes() const { return weight_bytes_; }
 
   private:
@@ -162,6 +166,9 @@ class MgEngine {
     std::vector<int> tap_of_layer_; ///< per layer: its slot in a taps row, or -1
     float* d_logits_ = nullptr;     ///< [kLogitRows][n_vocab]
     std::vector<float> logits_;
+    int32_t* d_best_ = nullptr;     ///< [kLogitRows]
+    std::vector<int32_t> best_;
+    bool best_only_ = false;
 
     bool attn_ref_ = false;
     bool tc_lin_ = false;         ///< small batches use Strata's int8 tensor-core kernel (and its Q8_1 activations)

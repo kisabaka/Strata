@@ -438,6 +438,39 @@ __global__ void __launch_bounds__(128) k_attn_tc(const __half* __restrict__ q, c
     }
 }
 
+// One block of 1024 threads per row: the index of the largest value, the lowest index among equals.
+__global__ void __launch_bounds__(1024) k_argmax_rows(const float* __restrict__ x, int N, int32_t* __restrict__ out) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const float* row = x + (size_t)blockIdx.x * N;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        const float v = row[i];
+        if (v > bv) { bv = v; bi = i; }  // ascending i: the first of equals stays
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = sv[lane];
+        bi = si[lane];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) out[blockIdx.x] = bi;
+    }
+}
+
 // Tree batches: row m's own two key tiles, positions tile_base .. tile_base + 31 as that row sees them: the cached
 // context below pos0, then m's ancestors in depth order (the root at pos0, m itself last), zeros after.
 // One block per (row, key); KD = HKV * D values per key. anc[m * 16 + d]: the row at depth d on m's path.
@@ -728,6 +761,10 @@ void mg_q8_0_rows_f32(const uint8_t* W, const uint8_t* act_img, float* C, int M,
 
 void mg_logit_finish(float* x, float scale, float softcap, int64_t n, cudaStream_t s) {
     k_logit_finish<<<grid_for(n, 256), 256, 0, s>>>(x, scale, softcap, (long long)n);
+}
+
+void mg_argmax_rows(const float* x, int M, int N, int32_t* out, cudaStream_t s) {
+    k_argmax_rows<<<M, 1024, 0, s>>>(x, N, out);
 }
 
 void mg_tree_commit(const MgKvRef* tab, int n_layers, const int32_t* path, int64_t pos0, int k, int KD, cudaStream_t s) {

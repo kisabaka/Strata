@@ -49,6 +49,9 @@ struct MgKvRef {
     int pad;
 };
 
+/// out[m] = the index of the largest of x[m][0 .. N), the lowest index among equals (as a host scan from 0 gives).
+void mg_argmax_rows(const float* x, int M, int N, int32_t* out, cudaStream_t s);
+
 /// After a tree batch at pos0: keep the path path[0] = 0, path[1..k] (row indices by depth) and move those rows'
 /// keys and values to slots pos0 + 1 .. pos0 + k in every layer. tab [n_layers] and path are device memory.
 void mg_tree_commit(const MgKvRef* tab, int n_layers, const int32_t* path, int64_t pos0, int k, int KD, cudaStream_t s);
