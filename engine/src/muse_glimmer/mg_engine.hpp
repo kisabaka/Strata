@@ -18,8 +18,9 @@ struct MgLayer {
     float* k_norm = nullptr;
     float* ffn_norm = nullptr;
     float* post_ffn_norm = nullptr;
-    __half* kc = nullptr;  ///< keys   [n_ctx][n_head_kv][head_dim], after norm and RoPE
-    __half* vc = nullptr;  ///< values [n_ctx][n_head_kv][head_dim]
+    __half* kc = nullptr;  ///< keys   [cap][n_head_kv][head_dim], after norm and RoPE; position p in slot p % cap
+    __half* vc = nullptr;  ///< values [cap][n_head_kv][head_dim]
+    int cap = 0;           ///< positions the two caches hold: the context for a global layer, less for a windowed one
 };
 
 class MgEngine {
@@ -29,15 +30,29 @@ class MgEngine {
     MgEngine(const MgEngine&) = delete;
     MgEngine& operator=(const MgEngine&) = delete;
 
-    /// Load a Muse-Glimmer GGUF onto `device`. n_ctx: positions the KV cache holds. chunk: most rows one eval takes.
-    bool load(const std::string& path, int device, int n_ctx, int chunk, std::string& err);
+    /// Load a Muse-Glimmer GGUF onto `device`. n_ctx: the context length. chunk: most rows one eval takes.
+    /// swa_keep: positions a sliding-window layer keeps beyond its window and one chunk, i.e. how far back
+    /// truncate() can go beyond one chunk without starting over (see can_truncate).
+    bool load(const std::string& path, int device, int n_ctx, int chunk, int swa_keep, std::string& err);
 
     /// Run `n` tokens at positions n_past .. n_past + n - 1 (n <= chunk) and advance n_past.
     /// logits_rows: 0 none, 1 the last row, n every row. The logits are then on the host, see logits().
     bool eval(const int32_t* toks, int n, int logits_rows, std::string& err);
 
-    /// Forget everything at and after position `pos`.
-    void truncate(int64_t pos) { if (pos < n_past_) n_past_ = pos < 0 ? 0 : pos; }
+    /// True when the engine can continue from position `pos` (<= n_past): the sliding-window layers keep only
+    /// their recent positions, so after a long run an old position can be reached again only from 0.
+    bool can_truncate(int64_t pos) const {
+        if (pos <= 0 || pos >= n_past_) return true;
+        const int64_t first_needed = pos - cfg_.n_swa + 1;
+        return (first_needed < 0 ? 0 : first_needed) >= ring_lo_;
+    }
+    /// Forget everything at and after position `pos`. When can_truncate(pos) is false this goes back to 0.
+    void truncate(int64_t pos) {
+        if (pos >= n_past_) return;
+        if (pos <= 0 || !can_truncate(pos)) { n_past_ = 0; ring_lo_ = 0; return; }
+        n_past_ = pos;
+    }
+    uint64_t kv_bytes() const { return kv_bytes_; }
 
     const MgConfig& config() const { return cfg_; }
     int64_t n_past() const { return n_past_; }
@@ -58,7 +73,10 @@ class MgEngine {
     int n_ctx_ = 0;
     int chunk_ = 0;
     int64_t n_past_ = 0;
+    int64_t ring_lo_ = 0;   ///< lowest position every sliding-window cache still holds
+    int swa_cap_ = 0;       ///< cache capacity of a sliding-window layer
     uint64_t weight_bytes_ = 0;
+    uint64_t kv_bytes_ = 0;
 
     std::vector<MgLayer> layers_;
     uint8_t* tok_embd_ = nullptr;

@@ -84,7 +84,7 @@ bool MgEngine::load_vec(const NcGgufDir& g, const std::string& name, int n, floa
     return true;
 }
 
-bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, std::string& err) {
+bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, int swa_keep, std::string& err) {
     NcGgufDir g;
     if (!g.open(path, err)) return false;
     if (!cfg_.load(g, err)) return false;
@@ -102,6 +102,9 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, s
     }
 
     const int E = cfg_.n_embd, F = cfg_.n_ff, Q = cfg_.q_dim(), KD = cfg_.kv_dim(), D = cfg_.head_dim;
+    // A windowed layer reads the window behind each row of a batch, written before it attends: window + chunk
+    // positions are live at once. swa_keep more let a reply be rolled back that far without starting over.
+    swa_cap_ = (int)std::min<int64_t>(n_ctx_, (int64_t)cfg_.n_swa + chunk_ + std::max(0, swa_keep));
 
     {   // token embedding: kept in its file format, rows are read one token at a time
         const GgufTensorInfo* ti = g.find("token_embd.weight");
@@ -137,8 +140,10 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, s
         if (!load_linear(g, p + "ffn_up.weight", E, F, l.ffn_up, err)) return false;
         if (!load_linear(g, p + "ffn_gate.weight", E, F, l.ffn_gate, err)) return false;
         if (!load_linear(g, p + "ffn_down.weight", F, E, l.ffn_down, err)) return false;
-        if (!dev_alloc(l.kc, (size_t)n_ctx_ * KD, owned_, err, "the key cache")) return false;
-        if (!dev_alloc(l.vc, (size_t)n_ctx_ * KD, owned_, err, "the value cache")) return false;
+        l.cap = cfg_.is_swa[(size_t)il] != 0 ? swa_cap_ : n_ctx_;
+        if (!dev_alloc(l.kc, (size_t)l.cap * KD, owned_, err, "the key cache")) return false;
+        if (!dev_alloc(l.vc, (size_t)l.cap * KD, owned_, err, "the value cache")) return false;
+        kv_bytes_ += (uint64_t)2 * l.cap * KD * sizeof(__half);
     }
 
     const size_t C = (size_t)chunk_;
@@ -213,11 +218,11 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         mg_rmsnorm(x_, l.attn_norm, cfg_.rms_eps, nullptr, nullptr, h_bf_, n, E, s);
         linear(h_bf_, l.wq, q_, n);
         linear(h_bf_, l.wgate, g_, n);
-        mg_head_norm_rope(q_, l.q_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, q_, nullptr, n, H, D, s);
+        mg_head_norm_rope(q_, l.q_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, q_, nullptr, 0, n, H, D, s);
         linear(h_bf_, l.wk, kv_, n);
-        mg_head_norm_rope(kv_, l.k_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, nullptr, l.kc, n, HKV, D, s);
+        mg_head_norm_rope(kv_, l.k_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, nullptr, l.kc, l.cap, n, HKV, D, s);
         linear(h_bf_, l.wv, kv_, n);
-        mg_store_half(kv_, l.vc, n_past_, n, KD, s);
+        mg_store_half(kv_, l.vc, n_past_, l.cap, n, KD, s);
 
         const int window = swa ? cfg_.n_swa : 0;
         for (int r0 = 0; r0 < n;) {
@@ -226,7 +231,7 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
             const size_t keys = (size_t)(window > 0 ? std::min<int64_t>(last_all + 1, window) : last_all + 1);
             const int fit = (int)std::max<size_t>(1, scores_elems_ / ((size_t)H * keys));
             const int rows = std::min(n - r0, fit);
-            mg_attention(q_ + (size_t)r0 * Q, l.kc, l.vc, att_ + (size_t)r0 * Q, scores_, rows, H, HKV, D,
+            mg_attention(q_ + (size_t)r0 * Q, l.kc, l.vc, l.cap, att_ + (size_t)r0 * Q, scores_, rows, H, HKV, D,
                          n_past_ + r0, window, att_scale, s);
             r0 += rows;
         }
@@ -263,6 +268,7 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         return false;
     }
     n_past_ += n;
+    ring_lo_ = std::max(ring_lo_, n_past_ - swa_cap_);
     return true;
 }
 

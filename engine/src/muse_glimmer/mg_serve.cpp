@@ -194,6 +194,7 @@ int mg_run_serve(MgEngine& eng, const MgServeOpts& opts) {
         size_t reused = 0;
         while (reused < history.size() && reused < ids.size() && history[reused] == ids[reused]) ++reused;
         if (reused == ids.size()) --reused;
+        if (!eng.can_truncate((int64_t)reused)) reused = 0;  // the windowed layers no longer hold that far back
         eng.truncate((int64_t)reused);
         history.resize(reused);
         if (reused > 0) say("RESUME %zu\n", reused);

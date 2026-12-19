@@ -45,6 +45,8 @@ int usage() {
         "  --pp N  --tg N  --repeats N\n"
         "  --ctx N                 context length (default 4096)\n"
         "  --chunk N               most tokens per batch (default 2048)\n"
+        "  --swa-keep N            positions the sliding-window layers keep beyond window + chunk, so a reply\n"
+        "                          that long can be rolled back without re-reading the prompt (default 8192)\n"
         "  --device N              CUDA device (default 0)\n",
         MUSE_GLIMMER_VERSION);
     return 2;
@@ -72,7 +74,7 @@ int main(int argc, char** argv) {
     std::string model, tokens_arg, tokens_file, dump_logits;
     bool info = false, bench = false, all_logits = false, serve = false;
     std::string stop_ids_arg;
-    int ctx = 4096, chunk = 2048, device = 0, pp = 512, tg = 64, repeats = 3, split = -1;
+    int ctx = 4096, chunk = 2048, device = 0, pp = 512, tg = 64, repeats = 3, split = -1, swa_keep = 8192;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](std::string& dst) { if (i + 1 >= argc) return false; dst = argv[++i]; return true; };
@@ -90,6 +92,7 @@ int main(int argc, char** argv) {
         else if (a == "--split") ok = nexti(split);
         else if (a == "--ctx") ok = nexti(ctx);
         else if (a == "--chunk") ok = nexti(chunk);
+        else if (a == "--swa-keep") ok = nexti(swa_keep);
         else if (a == "--device") ok = nexti(device);
         else if (a == "--pp") ok = nexti(pp);
         else if (a == "--tg") ok = nexti(tg);
@@ -104,7 +107,7 @@ int main(int argc, char** argv) {
     std::string err;
     MgEngine eng;
     const double t_load = now_s();
-    if (!eng.load(model, device, ctx, chunk, err)) {
+    if (!eng.load(model, device, ctx, chunk, swa_keep, err)) {
         std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str());
         return 1;
     }
@@ -121,6 +124,7 @@ int main(int argc, char** argv) {
         std::printf("rope base        %g\n", c.rope_base);
         std::printf("logit scale      %g   softcap %g\n", c.logit_scale, c.softcap);
         std::printf("weights on GPU   %.2f GB   loaded in %.1f s\n", eng.weight_bytes() / 1e9, now_s() - t_load);
+        std::printf("KV caches        %.2f GB for %d positions\n", eng.kv_bytes() / 1e9, eng.n_ctx());
         return 0;
     }
 

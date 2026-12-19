@@ -86,7 +86,7 @@ __global__ void k_rmsnorm(const float* x, const float* w, float eps, const float
 
 // One block per (row, head); blockDim.x == D (a multiple of 32, at most 256).
 __global__ void k_head_norm_rope(const float* x, const float* w, float eps, int rope, float base, long long pos0,
-                                 float* out_f32, __half* out_h, int H, int D) {
+                                 float* out_f32, __half* out_h, int H, int D, int cap) {
     __shared__ float sh[32];
     __shared__ float val[256];
     const int m = blockIdx.x / H;
@@ -107,17 +107,21 @@ __global__ void k_head_norm_rope(const float* x, const float* w, float eps, int 
         y = (i & 1) ? fmaf(x0, sn, x1 * cs) : fmaf(-x1, sn, x0 * cs);
     }
     if (out_f32 != nullptr) out_f32[off + i] = y;
-    if (out_h != nullptr) out_h[(size_t)(pos0 + m) * H * D + (size_t)(blockIdx.x % H) * D + i] = __float2half(y);
+    if (out_h != nullptr) out_h[(size_t)((pos0 + m) % cap) * H * D + (size_t)(blockIdx.x % H) * D + i] = __float2half(y);
 }
 
-__global__ void k_store_half(const float* x, __half* dst, long long n) {
+// Row m of x [M][N] goes to cache slot (pos0 + m) % cap.
+__global__ void k_store_half(const float* x, __half* dst, long long pos0, int N, int cap, long long n) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2half(x[i]);
+    if (i < n) {
+        const long long m = i / N;
+        dst[(size_t)((pos0 + m) % cap) * N + (size_t)(i - m * N)] = __float2half(x[i]);
+    }
 }
 
 // One block per (row, head): score of every visible key. scores row stride = max_keys.
 __global__ void k_attn_scores(const float* q, const __half* kc, float* scores, int H, int HKV, int D,
-                              long long pos0, int window, int max_keys, float scale) {
+                              long long pos0, int window, int max_keys, float scale, int cap) {
     __shared__ float qs[256];
     const int m = blockIdx.x / H, h = blockIdx.x % H;
     const int kvh = h / (H / HKV);
@@ -127,8 +131,11 @@ __global__ void k_attn_scores(const float* q, const __half* kc, float* scores, i
     const long long j0 = window > 0 ? (p - window + 1 > 0 ? p - window + 1 : 0) : 0;
     const int n = (int)(p - j0 + 1);
     float* srow = scores + (size_t)blockIdx.x * max_keys;
+    const int s0 = (int)(j0 % cap);
     for (int t = threadIdx.x; t < n; t += blockDim.x) {
-        const __half* k = kc + ((size_t)(j0 + t) * HKV + kvh) * D;
+        int slot = s0 + t;
+        if (slot >= cap) slot -= cap;
+        const __half* k = kc + ((size_t)slot * HKV + kvh) * D;
         float acc = 0.0f;
         for (int i = 0; i < D; ++i) acc = fmaf(qs[i], __half2float(k[i]), acc);
         srow[t] = acc * scale;
@@ -137,7 +144,7 @@ __global__ void k_attn_scores(const float* q, const __half* kc, float* scores, i
 
 // One block per (row, head), blockDim.x == D: softmax over the scores, then the weighted sum of values.
 __global__ void k_attn_out(const float* scores, const __half* vc, float* out, int H, int HKV, int D,
-                           long long pos0, int window, int max_keys) {
+                           long long pos0, int window, int max_keys, int cap) {
     __shared__ float sh[32];
     const int m = blockIdx.x / H, h = blockIdx.x % H;
     const int kvh = h / (H / HKV);
@@ -154,9 +161,11 @@ __global__ void k_attn_out(const float* scores, const __half* vc, float* out, in
     const float inv = 1.0f / sm;
     const int d = threadIdx.x;
     float acc = 0.0f;
+    int slot = (int)(j0 % cap);
     for (int t = 0; t < n; ++t) {
         const float pr = expf(srow[t] - mx);
-        acc = fmaf(pr, __half2float(vc[((size_t)(j0 + t) * HKV + kvh) * D + d]), acc);
+        acc = fmaf(pr, __half2float(vc[((size_t)slot * HKV + kvh) * D + d]), acc);
+        if (++slot == cap) slot = 0;
     }
     out[(size_t)blockIdx.x * D + d] = acc * inv;
 }
@@ -275,21 +284,22 @@ void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, flo
 }
 
 void mg_head_norm_rope(const float* x, const float* w, float eps, bool rope, float base, int64_t pos0,
-                       float* out_f32, __half* out_h, int M, int H, int D, cudaStream_t s) {
-    k_head_norm_rope<<<M * H, D, 0, s>>>(x, w, eps, rope ? 1 : 0, base, (long long)pos0, out_f32, out_h, H, D);
+                       float* out_f32, __half* out_h, int cap, int M, int H, int D, cudaStream_t s) {
+    k_head_norm_rope<<<M * H, D, 0, s>>>(x, w, eps, rope ? 1 : 0, base, (long long)pos0, out_f32, out_h, H, D,
+                                         cap > 0 ? cap : 1);
 }
 
-void mg_store_half(const float* x, __half* dst, int64_t pos0, int M, int N, cudaStream_t s) {
+void mg_store_half(const float* x, __half* dst, int64_t pos0, int cap, int M, int N, cudaStream_t s) {
     const long long n = (long long)M * N;
-    k_store_half<<<grid_for(n, 256), 256, 0, s>>>(x, dst + (size_t)pos0 * N, n);
+    k_store_half<<<grid_for(n, 256), 256, 0, s>>>(x, dst, (long long)pos0, N, cap, n);
 }
 
-void mg_attention(const float* q, const __half* kc, const __half* vc, float* out, float* scores,
+void mg_attention(const float* q, const __half* kc, const __half* vc, int cap, float* out, float* scores,
                   int M, int H, int HKV, int D, int64_t pos0, int window, float scale, cudaStream_t s) {
     const long long last = pos0 + M - 1;
     const int max_keys = (int)(window > 0 ? (last + 1 < window ? last + 1 : window) : last + 1);
-    k_attn_scores<<<M * H, 256, 0, s>>>(q, kc, scores, H, HKV, D, (long long)pos0, window, max_keys, scale);
-    k_attn_out<<<M * H, D, 0, s>>>(scores, vc, out, H, HKV, D, (long long)pos0, window, max_keys);
+    k_attn_scores<<<M * H, 256, 0, s>>>(q, kc, scores, H, HKV, D, (long long)pos0, window, max_keys, scale, cap);
+    k_attn_out<<<M * H, D, 0, s>>>(scores, vc, out, H, HKV, D, (long long)pos0, window, max_keys, cap);
 }
 
 void mg_gate_bf16(const float* a, const float* g, __nv_bfloat16* out, int64_t n, cudaStream_t s) {
