@@ -1,0 +1,45 @@
+// mg_kernels.cuh - Muse-Glimmer device kernels: embedding, norms, per-head QK norm + RoPE, attention, gate, SwiGLU.
+// The quantized linear layers come from the NemoChonk kernel library (nc_linear_f32).
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace strata::muse_glimmer {
+
+/// Token rows of a Q8_0 or F32 embedding table -> out [M][K] (float).
+void mg_embed(const uint8_t* table, bool q8_0, const int32_t* toks, float* out, int M, int K, cudaStream_t s);
+
+/// RMS norm of each row of x [M][N]: y = x / sqrt(mean(x^2) + eps) * w (w null: no weight).
+/// Writes add + y to out_f32 (add null: y alone; out_f32 may alias add) and/or y to out_bf16; either may be null.
+void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, float* out_f32, __nv_bfloat16* out_bf16,
+                int M, int N, cudaStream_t s);
+
+/// Per-head RMS norm with weight w [D], then RoPE (interleaved pairs, theta_j = pos * base^(-2j/D)) when rope.
+/// x [M][H][D]; row m sits at position pos0 + m. Writes float to out_f32 [M][H][D] and/or half to
+/// out_h + (pos0 + m) * H * D; either may be null.
+void mg_head_norm_rope(const float* x, const float* w, float eps, bool rope, float base, int64_t pos0,
+                       float* out_f32, __half* out_h, int M, int H, int D, cudaStream_t s);
+
+/// float [M][N] -> half, written at dst + pos0 * N.
+void mg_store_half(const float* x, __half* dst, int64_t pos0, int M, int N, cudaStream_t s);
+
+/// Causal attention for M query rows at positions pos0..pos0+M-1 against the cached keys / values
+/// (kc, vc: [pos][HKV][D] half). Query head h reads KV head h / (H / HKV). window > 0: a query at p sees
+/// positions p - window + 1 .. p; window 0: 0 .. p. scores: scratch for M * H * max_keys floats.
+/// out [M][H][D] float.
+void mg_attention(const float* q, const __half* kc, const __half* vc, float* out, float* scores,
+                  int M, int H, int HKV, int D, int64_t pos0, int window, float scale, cudaStream_t s);
+
+/// out = a * sigmoid(g), as BF16 for the next linear layer. a, g [n].
+void mg_gate_bf16(const float* a, const float* g, __nv_bfloat16* out, int64_t n, cudaStream_t s);
+
+/// out = silu(gate) * up, as BF16. [n].
+void mg_swiglu_bf16(const float* gate, const float* up, __nv_bfloat16* out, int64_t n, cudaStream_t s);
+
+/// logits = softcap * tanh(x * scale / softcap) (softcap 0: x * scale). In place, [n].
+void mg_logit_finish(float* x, float scale, float softcap, int64_t n, cudaStream_t s);
+
+}  // namespace strata::muse_glimmer

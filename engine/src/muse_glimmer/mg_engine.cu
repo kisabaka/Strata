@@ -1,0 +1,263 @@
+// mg_engine.cu - see mg_engine.hpp.
+#include "mg_engine.hpp"
+#include "mg_kernels.cuh"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace strata::muse_glimmer {
+
+using strata::nemochonk::GgufTensorInfo;
+using strata::nemochonk::NcGgufDir;
+using strata::nemochonk::NcLinearWeight;
+using strata::nemochonk::NcQuantType;
+
+namespace {
+
+template <typename T>
+bool dev_alloc(T*& p, size_t elems, std::vector<void*>& owned, std::string& err, const char* what) {
+    void* v = nullptr;
+    if (cudaMalloc(&v, elems * sizeof(T)) != cudaSuccess) {
+        err = std::string("out of device memory for ") + what;
+        return false;
+    }
+    owned.push_back(v);
+    p = static_cast<T*>(v);
+    return true;
+}
+
+}  // namespace
+
+MgEngine::~MgEngine() {
+    if (cublas_ != nullptr) cublasDestroy(cublas_);
+    for (void* p : owned_) cudaFree(p);
+    if (stream_ != nullptr) cudaStreamDestroy(stream_);
+}
+
+bool MgEngine::load_linear(const NcGgufDir& g, const std::string& name, int n_in, int n_out, NcLinearWeight& w,
+                           std::string& err) {
+    const GgufTensorInfo* ti = g.find(name);
+    if (ti == nullptr) {
+        err = "missing tensor " + name;
+        return false;
+    }
+    if (ti->dims.size() != 2 || ti->dims[0] != n_in || ti->dims[1] != n_out) {
+        err = "unexpected shape for " + name;
+        return false;
+    }
+    if (ti->qtype == NcQuantType::UNKNOWN) {
+        err = "unsupported weight format in " + name + " (GGUF type " + std::to_string(ti->gguf_type) + ")";
+        return false;
+    }
+    std::vector<uint8_t> host((size_t)ti->nbytes);
+    if (!g.read_tensor(name, host.data(), host.size(), err)) return false;
+    uint8_t* dev = nullptr;
+    if (!dev_alloc(dev, host.size(), owned_, err, name.c_str())) return false;
+    if (cudaMemcpy(dev, host.data(), host.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "upload failed for " + name;
+        return false;
+    }
+    weight_bytes_ += host.size();
+    w = NcLinearWeight{};
+    w.qtype = ti->qtype;
+    w.N = n_out;
+    w.K = n_in;
+    if (ti->qtype == NcQuantType::BF16) w.bf16 = reinterpret_cast<__nv_bfloat16*>(dev);
+    else w.raw = dev;
+    return true;
+}
+
+bool MgEngine::load_vec(const NcGgufDir& g, const std::string& name, int n, float*& dst, std::string& err) {
+    std::vector<float> v;
+    if (!g.read_tensor_f32(name, v, err)) {
+        if (err.empty()) err = "missing tensor " + name;
+        return false;
+    }
+    if ((int)v.size() != n) {
+        err = "unexpected size for " + name;
+        return false;
+    }
+    if (!dev_alloc(dst, (size_t)n, owned_, err, name.c_str())) return false;
+    cudaMemcpy(dst, v.data(), (size_t)n * sizeof(float), cudaMemcpyHostToDevice);
+    return true;
+}
+
+bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, std::string& err) {
+    NcGgufDir g;
+    if (!g.open(path, err)) return false;
+    if (!cfg_.load(g, err)) return false;
+    if (cudaSetDevice(device) != cudaSuccess) {
+        err = "cannot select CUDA device " + std::to_string(device);
+        return false;
+    }
+    device_ = device;
+    n_ctx_ = n_ctx;
+    chunk_ = std::max(1, std::min(chunk, n_ctx));
+    cudaStreamCreate(&stream_);
+    if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) {
+        err = "cuBLAS failed to start (out of device memory?)";
+        return false;
+    }
+
+    const int E = cfg_.n_embd, F = cfg_.n_ff, Q = cfg_.q_dim(), KD = cfg_.kv_dim(), D = cfg_.head_dim;
+
+    {   // token embedding: kept in its file format, rows are read one token at a time
+        const GgufTensorInfo* ti = g.find("token_embd.weight");
+        if (ti->qtype != NcQuantType::Q8_0 && ti->qtype != NcQuantType::F32) {
+            err = "token_embd.weight must be Q8_0 or F32 for now";
+            return false;
+        }
+        tok_embd_q8_ = ti->qtype == NcQuantType::Q8_0;
+        std::vector<uint8_t> host((size_t)ti->nbytes);
+        if (!g.read_tensor("token_embd.weight", host.data(), host.size(), err)) return false;
+        if (!dev_alloc(tok_embd_, host.size(), owned_, err, "token_embd.weight")) return false;
+        cudaMemcpy(tok_embd_, host.data(), host.size(), cudaMemcpyHostToDevice);
+        weight_bytes_ += host.size();
+    }
+    if (!load_linear(g, "output.weight", E, cfg_.n_vocab, head_, err)) return false;
+    if (!load_vec(g, "output_norm.weight", E, out_norm_, err)) return false;
+
+    layers_.resize((size_t)cfg_.n_layer);
+    for (int il = 0; il < cfg_.n_layer; ++il) {
+        MgLayer& l = layers_[(size_t)il];
+        const std::string p = "blk." + std::to_string(il) + ".";
+        if (!load_vec(g, p + "attn_norm.weight", E, l.attn_norm, err)) return false;
+        if (!load_vec(g, p + "post_attention_norm.weight", E, l.post_attn_norm, err)) return false;
+        if (!load_linear(g, p + "attn_q.weight", E, Q, l.wq, err)) return false;
+        if (!load_linear(g, p + "attn_k.weight", E, KD, l.wk, err)) return false;
+        if (!load_linear(g, p + "attn_v.weight", E, KD, l.wv, err)) return false;
+        if (!load_linear(g, p + "attn_output.weight", Q, E, l.wo, err)) return false;
+        if (!load_vec(g, p + "attn_q_norm.weight", D, l.q_norm, err)) return false;
+        if (!load_vec(g, p + "attn_k_norm.weight", D, l.k_norm, err)) return false;
+        if (!load_linear(g, p + "attn_gate.weight", E, Q, l.wgate, err)) return false;
+        if (!load_vec(g, p + "ffn_norm.weight", E, l.ffn_norm, err)) return false;
+        if (!load_vec(g, p + "post_ffw_norm.weight", E, l.post_ffn_norm, err)) return false;
+        if (!load_linear(g, p + "ffn_up.weight", E, F, l.ffn_up, err)) return false;
+        if (!load_linear(g, p + "ffn_gate.weight", E, F, l.ffn_gate, err)) return false;
+        if (!load_linear(g, p + "ffn_down.weight", F, E, l.ffn_down, err)) return false;
+        if (!dev_alloc(l.kc, (size_t)n_ctx_ * KD, owned_, err, "the key cache")) return false;
+        if (!dev_alloc(l.vc, (size_t)n_ctx_ * KD, owned_, err, "the value cache")) return false;
+    }
+
+    const size_t C = (size_t)chunk_;
+    if (!dev_alloc(d_toks_, C, owned_, err, "work buffers")) return false;
+    if (!dev_alloc(x_, C * E, owned_, err, "work buffers")) return false;
+    if (!dev_alloc(h_bf_, C * E, owned_, err, "work buffers")) return false;
+    if (!dev_alloc(q_, C * Q, owned_, err, "work buffers")) return false;
+    if (!dev_alloc(kv_, C * KD, owned_, err, "work buffers")) return false;
+    if (!dev_alloc(g_, C * Q, owned_, err, "work buffers")) return false;
+    if (!dev_alloc(att_, C * Q, owned_, err, "work buffers")) return false;
+    if (!dev_alloc(att_bf_, C * Q, owned_, err, "work buffers")) return false;
+    if (!dev_alloc(o_, C * E, owned_, err, "work buffers")) return false;
+    if (!dev_alloc(up_, C * F, owned_, err, "work buffers")) return false;
+    if (!dev_alloc(gate_, C * F, owned_, err, "work buffers")) return false;
+    if (!dev_alloc(ff_bf_, C * F, owned_, err, "work buffers")) return false;
+
+    // attention scores: rows of one eval are attended in groups that fit this scratch
+    const size_t per_row_global = (size_t)cfg_.n_head * (size_t)n_ctx_;
+    scores_elems_ = std::max(per_row_global, std::min<size_t>(C * per_row_global, (size_t)1 << 28));
+    if (!dev_alloc(scores_, scores_elems_, owned_, err, "the attention scratch")) return false;
+
+    // dense batches dequantize one matrix at a time into this scratch (the vocabulary head only ever sees small batches)
+    size_t max_nk = (size_t)F * E;
+    max_nk = std::max(max_nk, (size_t)Q * E);
+    lin_scratch_elems_ = max_nk + C * ((size_t)F + E);
+    if (!dev_alloc(lin_scratch_, lin_scratch_elems_, owned_, err, "the dequantize scratch")) return false;
+    if (!dev_alloc(act_scratch_, strata::nemochonk::nc_act_img_col_bytes(std::max(F, std::max(E, Q))) * 16, owned_, err,
+                   "the activation scratch")) return false;
+    if (!dev_alloc(d_logits_, (size_t)kSmallRows * cfg_.n_vocab, owned_, err, "the logits")) return false;
+    return true;
+}
+
+void MgEngine::linear(const __nv_bfloat16* a, const NcLinearWeight& w, float* c, int m) {
+    strata::nemochonk::nc_linear_f32(cublas_, a, w, c, m, lin_scratch_, stream_, nullptr, act_scratch_, lin_scratch_elems_);
+}
+
+bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& err) {
+    if (n <= 0 || n > chunk_) {
+        err = "eval takes 1.." + std::to_string(chunk_) + " tokens";
+        return false;
+    }
+    if (n_past_ + n > n_ctx_) {
+        err = "context is full";
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (toks[i] < 0 || toks[i] >= cfg_.n_vocab) {
+            err = "token id out of range";
+            return false;
+        }
+    }
+    const int E = cfg_.n_embd, F = cfg_.n_ff, Q = cfg_.q_dim(), KD = cfg_.kv_dim(), D = cfg_.head_dim;
+    const int H = cfg_.n_head, HKV = cfg_.n_head_kv;
+    const float att_scale = 1.0f / std::sqrt((float)D);
+    cudaStream_t s = stream_;
+
+    cudaMemcpyAsync(d_toks_, toks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    mg_embed(tok_embd_, tok_embd_q8_, d_toks_, o_, n, E, s);
+    mg_rmsnorm(o_, nullptr, cfg_.rms_eps, nullptr, x_, nullptr, n, E, s);
+
+    for (int il = 0; il < cfg_.n_layer; ++il) {
+        const MgLayer& l = layers_[(size_t)il];
+        const bool swa = cfg_.is_swa[(size_t)il] != 0;
+
+        // attention
+        mg_rmsnorm(x_, l.attn_norm, cfg_.rms_eps, nullptr, nullptr, h_bf_, n, E, s);
+        linear(h_bf_, l.wq, q_, n);
+        linear(h_bf_, l.wgate, g_, n);
+        mg_head_norm_rope(q_, l.q_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, q_, nullptr, n, H, D, s);
+        linear(h_bf_, l.wk, kv_, n);
+        mg_head_norm_rope(kv_, l.k_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, nullptr, l.kc, n, HKV, D, s);
+        linear(h_bf_, l.wv, kv_, n);
+        mg_store_half(kv_, l.vc, n_past_, n, KD, s);
+
+        const int window = swa ? cfg_.n_swa : 0;
+        for (int r0 = 0; r0 < n;) {
+            // rows r0.. as long as their score rows fit the scratch
+            const int64_t last_all = n_past_ + n - 1;
+            const size_t keys = (size_t)(window > 0 ? std::min<int64_t>(last_all + 1, window) : last_all + 1);
+            const int fit = (int)std::max<size_t>(1, scores_elems_ / ((size_t)H * keys));
+            const int rows = std::min(n - r0, fit);
+            mg_attention(q_ + (size_t)r0 * Q, l.kc, l.vc, att_ + (size_t)r0 * Q, scores_, rows, H, HKV, D,
+                         n_past_ + r0, window, att_scale, s);
+            r0 += rows;
+        }
+        mg_gate_bf16(att_, g_, att_bf_, (int64_t)n * Q, s);
+        linear(att_bf_, l.wo, o_, n);
+        mg_rmsnorm(o_, l.post_attn_norm, cfg_.post_eps, x_, x_, nullptr, n, E, s);
+
+        // feed-forward
+        mg_rmsnorm(x_, l.ffn_norm, cfg_.rms_eps, nullptr, nullptr, h_bf_, n, E, s);
+        linear(h_bf_, l.ffn_up, up_, n);
+        linear(h_bf_, l.ffn_gate, gate_, n);
+        mg_swiglu_bf16(gate_, up_, ff_bf_, (int64_t)n * F, s);
+        linear(ff_bf_, l.ffn_down, o_, n);
+        mg_rmsnorm(o_, l.post_ffn_norm, cfg_.post_eps, x_, x_, nullptr, n, E, s);
+    }
+
+    logits_.clear();
+    if (logits_rows > 0) {
+        const int rows = std::min(logits_rows, n);
+        const int first = n - rows;
+        mg_rmsnorm(x_, out_norm_, cfg_.rms_eps, nullptr, nullptr, h_bf_, n, E, s);
+        logits_.resize((size_t)rows * cfg_.n_vocab);
+        for (int r = 0; r < rows; r += kSmallRows) {
+            const int m = std::min(kSmallRows, rows - r);
+            linear(h_bf_ + (size_t)(first + r) * E, head_, d_logits_, m);
+            mg_logit_finish(d_logits_, cfg_.logit_scale, cfg_.softcap, (int64_t)m * cfg_.n_vocab, s);
+            cudaMemcpyAsync(logits_.data() + (size_t)r * cfg_.n_vocab, d_logits_, (size_t)m * cfg_.n_vocab * sizeof(float),
+                            cudaMemcpyDeviceToHost, s);
+            cudaStreamSynchronize(s);
+        }
+    }
+    if (cudaStreamSynchronize(s) != cudaSuccess) {
+        err = "a device error occurred during eval";
+        return false;
+    }
+    n_past_ += n;
+    return true;
+}
+
+}  // namespace strata::muse_glimmer

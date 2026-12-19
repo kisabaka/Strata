@@ -1,0 +1,166 @@
+// mg_main.cpp - strata-muse-glimmer command line.
+//
+//   strata-muse-glimmer --model <file.gguf> --info
+//   strata-muse-glimmer --model <file.gguf> --tokens 1,2,3 | --tokens-file <int32 file> [--dump-logits out.bin]
+//   strata-muse-glimmer --model <file.gguf> --bench [--pp N] [--tg N] [--repeats N]
+#include "mg_engine.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#ifndef MUSE_GLIMMER_VERSION
+#define MUSE_GLIMMER_VERSION "dev"
+#endif
+
+using strata::muse_glimmer::MgConfig;
+using strata::muse_glimmer::MgEngine;
+
+namespace {
+
+double now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+int usage() {
+    std::fprintf(stderr,
+        "strata-muse-glimmer %s\n"
+        "  --model <file.gguf>     Muse-Glimmer GGUF\n"
+        "  --info                  print the model's shape and exit\n"
+        "  --tokens 1,2,3          token ids to run\n"
+        "  --tokens-file <file>    token ids as raw little-endian int32\n"
+        "  --dump-logits <file>    write the last row's logits as raw float32\n"
+        "  --split N               feed the first N tokens as one batch, the rest one at a time (default: all at once)\n"
+        "  --bench                 time a prompt of --pp tokens and --tg generated tokens\n"
+        "  --pp N  --tg N  --repeats N\n"
+        "  --ctx N                 context length (default 4096)\n"
+        "  --chunk N               most tokens per batch (default 2048)\n"
+        "  --device N              CUDA device (default 0)\n",
+        MUSE_GLIMMER_VERSION);
+    return 2;
+}
+
+bool feed(MgEngine& e, const std::vector<int32_t>& toks, size_t from, size_t to, bool want_logits, std::string& err) {
+    const size_t chunk = (size_t)e.chunk();
+    for (size_t i = from; i < to;) {
+        const size_t n = std::min(chunk, to - i);
+        const bool last = i + n == to;
+        if (!e.eval(toks.data() + i, (int)n, last && want_logits ? 1 : 0, err)) return false;
+        i += n;
+    }
+    return true;
+}
+
+int argmax(const std::vector<float>& v) {
+    return (int)(std::max_element(v.begin(), v.end()) - v.begin());
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string model, tokens_arg, tokens_file, dump_logits;
+    bool info = false, bench = false;
+    int ctx = 4096, chunk = 2048, device = 0, pp = 512, tg = 64, repeats = 3, split = -1;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&](std::string& dst) { if (i + 1 >= argc) return false; dst = argv[++i]; return true; };
+        auto nexti = [&](int& dst) { std::string s; if (!next(s)) return false; dst = std::atoi(s.c_str()); return true; };
+        bool ok = true;
+        if (a == "--model" || a == "-m") ok = next(model);
+        else if (a == "--info") info = true;
+        else if (a == "--bench") bench = true;
+        else if (a == "--tokens") ok = next(tokens_arg);
+        else if (a == "--tokens-file") ok = next(tokens_file);
+        else if (a == "--dump-logits") ok = next(dump_logits);
+        else if (a == "--split") ok = nexti(split);
+        else if (a == "--ctx") ok = nexti(ctx);
+        else if (a == "--chunk") ok = nexti(chunk);
+        else if (a == "--device") ok = nexti(device);
+        else if (a == "--pp") ok = nexti(pp);
+        else if (a == "--tg") ok = nexti(tg);
+        else if (a == "--repeats") ok = nexti(repeats);
+        else if (a == "--version") { std::printf("%s\n", MUSE_GLIMMER_VERSION); return 0; }
+        else ok = false;
+        if (!ok) return usage();
+    }
+    if (model.empty()) return usage();
+    if (bench) ctx = std::max(ctx, pp + tg + 8);
+
+    std::string err;
+    MgEngine eng;
+    const double t_load = now_s();
+    if (!eng.load(model, device, ctx, chunk, err)) {
+        std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str());
+        return 1;
+    }
+    const MgConfig& c = eng.config();
+    if (info) {
+        int n_swa_layers = 0;
+        for (uint8_t s : c.is_swa) n_swa_layers += s;
+        std::printf("model            %s\n", c.name.c_str());
+        std::printf("layers           %d (%d sliding-window, %d global)\n", c.n_layer, n_swa_layers, c.n_layer - n_swa_layers);
+        std::printf("width            %d   ffn %d\n", c.n_embd, c.n_ff);
+        std::printf("heads            %d query, %d key/value, size %d\n", c.n_head, c.n_head_kv, c.head_dim);
+        std::printf("sliding window   %d\n", c.n_swa);
+        std::printf("vocab            %d   bos %d  eos %d  eot %d\n", c.n_vocab, c.bos, c.eos, c.eot);
+        std::printf("rope base        %g\n", c.rope_base);
+        std::printf("logit scale      %g   softcap %g\n", c.logit_scale, c.softcap);
+        std::printf("weights on GPU   %.2f GB   loaded in %.1f s\n", eng.weight_bytes() / 1e9, now_s() - t_load);
+        return 0;
+    }
+
+    if (bench) {
+        std::vector<int32_t> toks((size_t)pp);
+        uint32_t x = 12345;
+        for (auto& t : toks) { x = x * 1664525u + 1013904223u; t = (int32_t)((x >> 8) % (uint32_t)std::min(c.n_vocab, 100000)); }
+        std::printf("| run | prompt tok | prompt tok/s | decode tok | decode tok/s |\n|---|---:|---:|---:|---:|\n");
+        for (int r = 0; r < repeats; ++r) {
+            eng.truncate(0);
+            const double t0 = now_s();
+            if (!feed(eng, toks, 0, toks.size(), true, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
+            const double t1 = now_s();
+            int32_t tok = argmax(eng.logits());
+            for (int i = 0; i < tg; ++i) {
+                if (!eng.eval(&tok, 1, 1, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
+                tok = argmax(eng.logits());
+            }
+            const double t2 = now_s();
+            std::printf("| %d | %d | %.0f | %d | %.1f |\n", r + 1, pp, pp / (t1 - t0), tg, tg / (t2 - t1));
+            std::fflush(stdout);
+        }
+        return 0;
+    }
+
+    std::vector<int32_t> toks;
+    if (!tokens_file.empty()) {
+        std::ifstream f(tokens_file, std::ios::binary);
+        if (!f) { std::fprintf(stderr, "strata-muse-glimmer: cannot open %s\n", tokens_file.c_str()); return 1; }
+        int32_t t;
+        while (f.read(reinterpret_cast<char*>(&t), 4)) toks.push_back(t);
+    } else {
+        for (size_t p = 0; p < tokens_arg.size();) {
+            size_t q = tokens_arg.find(',', p);
+            if (q == std::string::npos) q = tokens_arg.size();
+            if (q > p) toks.push_back((int32_t)std::atoi(tokens_arg.substr(p, q - p).c_str()));
+            p = q + 1;
+        }
+    }
+    if (toks.empty()) return usage();
+    const size_t n_batch = split < 0 ? toks.size() : std::min<size_t>((size_t)split, toks.size());
+    bool ok = n_batch == 0 || feed(eng, toks, 0, n_batch, n_batch == toks.size(), err);
+    for (size_t i = n_batch; ok && i < toks.size(); ++i) ok = eng.eval(&toks[i], 1, i + 1 == toks.size() ? 1 : 0, err);
+    if (!ok) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
+    const std::vector<float>& lg = eng.logits();
+    const int top = argmax(lg);
+    std::printf("tokens %zu  top-1 %d  logit %.6f\n", toks.size(), top, lg[(size_t)top]);
+    if (!dump_logits.empty()) {
+        std::ofstream f(dump_logits, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(lg.data()), (std::streamsize)(lg.size() * sizeof(float)));
+    }
+    return 0;
+}
