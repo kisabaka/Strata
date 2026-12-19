@@ -15,6 +15,7 @@ constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) an
 constexpr int kDf2Kv = 8;              ///< Flash-Next K/V heads
 constexpr int kDf2Gqa = 4;             ///< Flash-Next query heads per K/V head
 constexpr int kDf2Hd = 128;            ///< head dim
+constexpr int kDf2MaxHidden = 7 * 1024; ///< widest drafter (df2_conv_rms_quant carries a row in 1024-wide tiles: 3 up to 3072, 7 above)
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
 constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up to 33 chunks of 64 keys (part: kDf2PartChunks x 8 x 32 x 130 floats)
@@ -93,7 +94,7 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
 
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
-/// rows <= 8, H <= 3072 (H a multiple of 32).
+/// rows <= 8, H <= kDf2MaxHidden (H a multiple of 32).
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream, int block_len = 0);
 /// The block's q (q_heads x 128) and k (k_heads x 128) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).

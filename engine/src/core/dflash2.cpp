@@ -396,13 +396,14 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = "dflash2: target tap layers must be distinct and nonnegative";
         return false;
     }
-    // The finish convolution holds three 1024-element tiles. The hidden, MLP and attention
+    // The finish convolution holds up to seven 1024-element tiles. The hidden, MLP and attention
     // widths are GEMM reduction dimensions (multiples of 512); projected outputs need 16 rows.
+    // A drafter trained on a longer block (Muse-Glimmer's: 16) runs its first kRows rows: the anchor and kRows - 1 masks.
     if (tensors_.empty() || taps_.empty() || L_ < 1 || L_ > kMaxLayers ||
         HD_ != kernels::kDf2Hd || NH_ < 4 || NH_ % 4 ||
-        NKV_ < 1 || (NH_ / 4) % NKV_ || (int64_t) NH_ + NKV_ > 65535 || N_ < 512 || N_ > 3072 || N_ % 512 ||
+        NKV_ < 1 || (NH_ / 4) % NKV_ || (int64_t) NH_ + NKV_ > 65535 || N_ < 512 || N_ > kernels::kDf2MaxHidden || N_ % 512 ||
         I_ <= 0 || I_ > INT_MAX / 2 || I_ % 512 || group_ <= 0 || N_ % group_ || conv_stride() % 16 ||
-        window_ < 1 || window_ > kRing - 16 || conv_kernel != 2 || block != kRows ||
+        window_ < 1 || window_ > kRing - 16 || conv_kernel != 2 || block < kRows ||
         top_k != kernels::kDf2TopK || rank_ != 256 || vocab_ <= 0 || vocab_ > INT_MAX ||
         mask_token_ < 0 || mask_token_ >= vocab_) {
         err = "dflash2: unsupported DF2P geometry (check attention heads, 512-wide GEMM tiles, convolution, block, window and selector)";
