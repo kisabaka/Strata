@@ -76,7 +76,7 @@ target_compile_options(muse_glimmer_core PRIVATE
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>
 )
 
-add_executable(strata-muse-glimmer mg_main.cpp)
+add_executable(strata-muse-glimmer mg_main.cpp mg_serve.cpp)
 target_compile_definitions(strata-muse-glimmer PRIVATE MUSE_GLIMMER_VERSION="${MUSE_GLIMMER_VERSION}")
 target_link_libraries(strata-muse-glimmer PRIVATE muse_glimmer_core)
 if(COMMAND strata_utf8_manifest)
@@ -91,3 +91,12 @@ foreach(_t muse_glimmer_core strata-muse-glimmer)
     set_target_properties(${_t} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   endif()
 endforeach()
+
+add_executable(mg_unit_test mg_unit_test.cpp)
+target_include_directories(mg_unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+if(_mg_standalone)
+  enable_testing()
+endif()
+if(_mg_standalone OR STRATA_BUILD_TESTS)
+  add_test(NAME mg_unit_test COMMAND mg_unit_test)
+endif()

@@ -3,7 +3,9 @@
 //   strata-muse-glimmer --model <file.gguf> --info
 //   strata-muse-glimmer --model <file.gguf> --tokens 1,2,3 | --tokens-file <int32 file> [--dump-logits out.bin]
 //   strata-muse-glimmer --model <file.gguf> --bench [--pp N] [--tg N] [--repeats N]
+//   strata-muse-glimmer --serve --model <file.gguf> [--ctx N] [--chunk N]      (the line protocol of mg_serve.hpp)
 #include "mg_engine.hpp"
+#include "mg_serve.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -37,6 +39,8 @@ int usage() {
         "  --dump-logits <file>    write the last row's logits as raw float32\n"
         "  --all-logits            ask for logits of every row (the dump still holds the last one)\n"
         "  --split N               feed the first N tokens as one batch, the rest one at a time (default: all at once)\n"
+        "  --serve                 serve the line protocol on stdin / stdout (Strata's server starts this)\n"
+        "  --stop-ids 1,2          more ids that end a reply in --serve\n"
         "  --bench                 time a prompt of --pp tokens and --tg generated tokens\n"
         "  --pp N  --tg N  --repeats N\n"
         "  --ctx N                 context length (default 4096)\n"
@@ -66,7 +70,8 @@ int argmax(const std::vector<float>& v) {
 
 int main(int argc, char** argv) {
     std::string model, tokens_arg, tokens_file, dump_logits;
-    bool info = false, bench = false, all_logits = false;
+    bool info = false, bench = false, all_logits = false, serve = false;
+    std::string stop_ids_arg;
     int ctx = 4096, chunk = 2048, device = 0, pp = 512, tg = 64, repeats = 3, split = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -76,6 +81,8 @@ int main(int argc, char** argv) {
         if (a == "--model" || a == "-m") ok = next(model);
         else if (a == "--info") info = true;
         else if (a == "--bench") bench = true;
+        else if (a == "--serve") serve = true;
+        else if (a == "--stop-ids") ok = next(stop_ids_arg);
         else if (a == "--all-logits") all_logits = true;
         else if (a == "--tokens") ok = next(tokens_arg);
         else if (a == "--tokens-file") ok = next(tokens_file);
@@ -115,6 +122,17 @@ int main(int argc, char** argv) {
         std::printf("logit scale      %g   softcap %g\n", c.logit_scale, c.softcap);
         std::printf("weights on GPU   %.2f GB   loaded in %.1f s\n", eng.weight_bytes() / 1e9, now_s() - t_load);
         return 0;
+    }
+
+    if (serve) {
+        strata::muse_glimmer::MgServeOpts so;
+        for (size_t p = 0; p < stop_ids_arg.size();) {
+            size_t q = stop_ids_arg.find(',', p);
+            if (q == std::string::npos) q = stop_ids_arg.size();
+            if (q > p) so.extra_stop_ids.push_back((int32_t)std::atoi(stop_ids_arg.substr(p, q - p).c_str()));
+            p = q + 1;
+        }
+        return strata::muse_glimmer::mg_run_serve(eng, so);
     }
 
     if (bench) {
