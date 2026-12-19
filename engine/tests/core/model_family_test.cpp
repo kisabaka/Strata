@@ -247,6 +247,19 @@ int main(int argc, char** argv) {
               "Flash-Next's engine path does not claim to run it");
     }
     {
+        // Muse-Glimmer runs in its own program (strata-muse-glimmer): this one names it and the build flag.
+        check(strata::model_family_from_arch("muse-glimmer") == strata::ModelFamily::MuseGlimmer &&
+                  strata::model_family_from_arch(strata::model_family_arch(strata::ModelFamily::MuseGlimmer)) ==
+                      strata::ModelFamily::MuseGlimmer,
+              "model_family_from_arch: muse-glimmer -> MuseGlimmer, and back");
+        const std::string e = strata::model_family_not_supported(strata::ModelFamily::MuseGlimmer);
+        check(e.find("muse-glimmer") != std::string::npos && e.find("strata-muse-glimmer") != std::string::npos &&
+                  e.find("STRATA_BUILD_MUSE_GLIMMER") != std::string::npos,
+              "its refusal names the architecture, the program and the build flag");
+        check(!strata::model_family_runs(strata::ModelFamily::MuseGlimmer),
+              "Flash-Next's engine path does not claim to run it");
+    }
+    {
         // the geometry of the real models, from their metadata values
         const fs::path q36 = d.path / "q36g.gguf", fn = d.path / "fng.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 248320), {});
