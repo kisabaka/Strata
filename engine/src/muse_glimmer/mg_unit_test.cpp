@@ -160,7 +160,7 @@ static int test_kernels() {
             float* dx = d.up(x); float* dw = d.up(w);
             float* of = d.make<float>((size_t)M * H * D);
             __half* oh = d.make<__half>((size_t)cap * H * D);
-            mg_head_norm_rope(dx, dw, eps, rope != 0, base, pos0, of, oh, cap, M, H, D, 0);
+            mg_head_norm_rope(dx, H * D, dw, eps, rope != 0, base, pos0, of, oh, cap, M, H, D, 0);
             // positions run to 1e3 radians: float sin/cos of a float angle limits the agreement
             bad += report(rope ? "head norm + RoPE (float)" : "head norm (float)", rel_err(d.down(of, (size_t)M * H * D), ref), rope ? 2e-3 : 1e-5);
             // row m sits in slot (pos0 + m) % cap
@@ -228,9 +228,9 @@ static int test_kernels() {
         float* da = d.up(a); float* db = d.up(b);
         __nv_bfloat16* ob = d.make<__nv_bfloat16>(n);
         auto as_f = [](const std::vector<__nv_bfloat16>& h) { std::vector<float> f(h.size()); for (size_t i = 0; i < h.size(); ++i) f[i] = __bfloat162float(h[i]); return f; };
-        mg_gate_bf16(da, db, ob, (int64_t)n, 0);
+        mg_gate_bf16(da, db, (int)n, ob, 1, (int)n, 0);
         bad += report("gate: a * sigmoid(g)", rel_err(as_f(d.down(ob, n)), rg), 5e-3);
-        mg_swiglu_bf16(da, db, ob, (int64_t)n, 0);
+        mg_swiglu_bf16(da, db, (int)n, ob, 1, (int)n, 0);
         bad += report("SwiGLU: silu(gate) * up", rel_err(as_f(d.down(ob, n)), rs), 5e-3);
         float* dl = d.up(a);
         mg_logit_finish(dl, 3.5f, 20.0f, (int64_t)n, 0);
@@ -240,7 +240,7 @@ static int test_kernels() {
         auto x = rnd((size_t)M * N, g);
         float* dx = d.up(x);
         __half* oh = d.make<__half>((size_t)cap * N);
-        mg_store_half(dx, oh, 7, cap, M, N, 0);
+        mg_store_half(dx, N, oh, 7, cap, M, N, 0);
         auto hh = d.down(oh, (size_t)cap * N);
         std::vector<float> got, want;
         for (int m = 0; m < M; ++m) for (int i = 0; i < N; ++i) { got.push_back(__half2float(hh[(size_t)((7 + m) % cap) * N + i])); want.push_back(x[(size_t)m * N + i]); }

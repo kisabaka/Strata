@@ -11,7 +11,10 @@
 namespace strata::muse_glimmer {
 
 struct MgLayer {
-    strata::nemochonk::NcLinearWeight wq, wk, wv, wo, wgate, ffn_up, ffn_gate, ffn_down;
+    /// Matrices that read the same input are stored as one, rows appended, so a pass is one multiply:
+    ///   w_in  = attn_q | attn_gate | attn_k | attn_v   (2 * q_dim + 2 * kv_dim rows)
+    ///   w_ff  = ffn_gate | ffn_up                       (2 * n_ff rows)
+    strata::nemochonk::NcLinearWeight w_in, wo, w_ff, ffn_down;
     float* attn_norm = nullptr;
     float* post_attn_norm = nullptr;
     float* q_norm = nullptr;
@@ -73,8 +76,9 @@ class MgEngine {
     uint64_t weight_bytes() const { return weight_bytes_; }
 
   private:
-    bool load_linear(const strata::nemochonk::NcGgufDir& g, const std::string& name, int n_in, int n_out,
-                     strata::nemochonk::NcLinearWeight& w, std::string& err);
+    /// Load the named matrices (all n_in wide, the same format) as one, rows appended in the order given.
+    bool load_linear(const strata::nemochonk::NcGgufDir& g, const std::vector<std::string>& names,
+                     const std::vector<int>& n_outs, int n_in, strata::nemochonk::NcLinearWeight& w, std::string& err);
     bool load_vec(const strata::nemochonk::NcGgufDir& g, const std::string& name, int n, float*& dst, std::string& err);
     void linear(const __nv_bfloat16* a, const strata::nemochonk::NcLinearWeight& w, float* c, int m);
 
@@ -102,17 +106,15 @@ class MgEngine {
     int32_t* d_toks_ = nullptr;
     float* x_ = nullptr;            ///< residual stream [chunk][n_embd]
     __nv_bfloat16* h_bf_ = nullptr; ///< normed input of a sub-block [chunk][n_embd]
-    float* q_ = nullptr;            ///< [chunk][q_dim]
+    float* a_in_ = nullptr;         ///< w_in's output [chunk][2 * q_dim + 2 * kv_dim]: q | gate | k | v
+    float* q_ = nullptr;            ///< [chunk][q_dim] (reference attention only)
     __half* qh_ = nullptr;          ///< queries after norm and RoPE, for the tensor-core attention
     float* att_part_ = nullptr;     ///< its per-split results
     bool attn_tc_ = false;          ///< the shape allows the tensor-core attention
-    float* kv_ = nullptr;           ///< [chunk][kv_dim]
-    float* g_ = nullptr;            ///< gate [chunk][q_dim]
     float* att_ = nullptr;          ///< [chunk][q_dim]
     __nv_bfloat16* att_bf_ = nullptr;
     float* o_ = nullptr;            ///< [chunk][n_embd]
-    float* up_ = nullptr;           ///< [chunk][n_ff]
-    float* gate_ = nullptr;         ///< [chunk][n_ff]
+    float* a_ff_ = nullptr;         ///< w_ff's output [chunk][2 * n_ff]: gate | up
     __nv_bfloat16* ff_bf_ = nullptr;
     float* scores_ = nullptr;
     size_t scores_elems_ = 0;

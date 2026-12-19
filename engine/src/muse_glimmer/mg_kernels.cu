@@ -87,14 +87,14 @@ __global__ void k_rmsnorm(const float* x, const float* w, float eps, const float
 }
 
 // One block per (row, head); blockDim.x == D (a multiple of 32, at most 256).
-__global__ void k_head_norm_rope(const float* x, const float* w, float eps, int rope, float base, long long pos0,
-                                 float* out_f32, __half* out_h, int H, int D, int cap) {
+__global__ void k_head_norm_rope(const float* x, int x_stride, const float* w, float eps, int rope, float base,
+                                 long long pos0, float* out_f32, __half* out_h, int H, int D, int cap) {
     __shared__ float sh[32];
     __shared__ float val[256];
     const int m = blockIdx.x / H;
     const size_t off = (size_t)blockIdx.x * D;
     const int i = threadIdx.x;
-    const float v = x[off + i];
+    const float v = x[(size_t)m * x_stride + (size_t)(blockIdx.x % H) * D + i];
     const float tot = block_sum(v * v, sh);
     const float rs = rsqrtf(tot / (float)D + eps);
     val[i] = v * rs * w[i];
@@ -115,12 +115,13 @@ __global__ void k_head_norm_rope(const float* x, const float* w, float eps, int 
     }
 }
 
-// Row m of x [M][N] goes to cache slot (pos0 + m) % cap.
-__global__ void k_store_half(const float* x, __half* dst, long long pos0, int N, int cap, long long n) {
+// Row m of x (rows x_stride apart, N values each) goes to cache slot (pos0 + m) % cap.
+__global__ void k_store_half(const float* x, int x_stride, __half* dst, long long pos0, int N, int cap, long long n) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const long long m = i / N;
-        dst[(size_t)((pos0 + m) % cap) * N + (size_t)(i - m * N)] = __float2half(x[i]);
+        const size_t c = (size_t)(i - m * N);
+        dst[(size_t)((pos0 + m) % cap) * N + c] = __float2half(x[(size_t)m * x_stride + c]);
     }
 }
 
@@ -331,16 +332,23 @@ __global__ void k_attn_tc_merge(const float* __restrict__ part, float* __restric
     out[(size_t)blockIdx.x * D + d] = acc / l;
 }
 
-__global__ void k_gate_bf16(const float* a, const float* g, __nv_bfloat16* out, long long n) {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = __float2bfloat16(a[i] / (1.0f + expf(-g[i])));
-}
-
-__global__ void k_swiglu_bf16(const float* gate, const float* up, __nv_bfloat16* out, long long n) {
+// a, out: [M][N] dense; g: rows g_stride apart.
+__global__ void k_gate_bf16(const float* a, const float* g, int g_stride, __nv_bfloat16* out, int N, long long n) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        const float g = gate[i];
-        out[i] = __float2bfloat16(g / (1.0f + expf(-g)) * up[i]);
+        const long long m = i / N;
+        out[i] = __float2bfloat16(a[i] / (1.0f + expf(-g[(size_t)m * g_stride + (size_t)(i - m * N)])));
+    }
+}
+
+// gate, up: rows in_stride apart; out [M][N] dense.
+__global__ void k_swiglu_bf16(const float* gate, const float* up, int in_stride, __nv_bfloat16* out, int N, long long n) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const long long m = i / N;
+        const size_t o = (size_t)m * in_stride + (size_t)(i - m * N);
+        const float g = gate[o];
+        out[i] = __float2bfloat16(g / (1.0f + expf(-g)) * up[o]);
     }
 }
 
@@ -444,14 +452,14 @@ void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, flo
     k_rmsnorm<<<M, 256, 0, s>>>(x, w, eps, add, out_f32, out_bf16, N);
 }
 
-void mg_head_norm_rope(const float* x, const float* w, float eps, bool rope, float base, int64_t pos0,
+void mg_head_norm_rope(const float* x, int x_stride, const float* w, float eps, bool rope, float base, int64_t pos0,
                        float* out_f32, __half* out_h, int cap, int M, int H, int D, cudaStream_t s) {
-    k_head_norm_rope<<<M * H, D, 0, s>>>(x, w, eps, rope ? 1 : 0, base, (long long)pos0, out_f32, out_h, H, D, cap);
+    k_head_norm_rope<<<M * H, D, 0, s>>>(x, x_stride, w, eps, rope ? 1 : 0, base, (long long)pos0, out_f32, out_h, H, D, cap);
 }
 
-void mg_store_half(const float* x, __half* dst, int64_t pos0, int cap, int M, int N, cudaStream_t s) {
+void mg_store_half(const float* x, int x_stride, __half* dst, int64_t pos0, int cap, int M, int N, cudaStream_t s) {
     const long long n = (long long)M * N;
-    k_store_half<<<grid_for(n, 256), 256, 0, s>>>(x, dst, (long long)pos0, N, cap, n);
+    k_store_half<<<grid_for(n, 256), 256, 0, s>>>(x, x_stride, dst, (long long)pos0, N, cap, n);
 }
 
 void mg_attention(const float* q, const __half* kc, const __half* vc, int cap, float* out, float* scores,
@@ -486,12 +494,14 @@ void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int ca
     k_attn_tc_merge<<<M * H, D, 0, s>>>(part, out, H, HKV, D, splits);
 }
 
-void mg_gate_bf16(const float* a, const float* g, __nv_bfloat16* out, int64_t n, cudaStream_t s) {
-    k_gate_bf16<<<grid_for(n, 256), 256, 0, s>>>(a, g, out, (long long)n);
+void mg_gate_bf16(const float* a, const float* g, int g_stride, __nv_bfloat16* out, int M, int N, cudaStream_t s) {
+    const long long n = (long long)M * N;
+    k_gate_bf16<<<grid_for(n, 256), 256, 0, s>>>(a, g, g_stride, out, N, n);
 }
 
-void mg_swiglu_bf16(const float* gate, const float* up, __nv_bfloat16* out, int64_t n, cudaStream_t s) {
-    k_swiglu_bf16<<<grid_for(n, 256), 256, 0, s>>>(gate, up, out, (long long)n);
+void mg_swiglu_bf16(const float* gate, const float* up, int in_stride, __nv_bfloat16* out, int M, int N, cudaStream_t s) {
+    const long long n = (long long)M * N;
+    k_swiglu_bf16<<<grid_for(n, 256), 256, 0, s>>>(gate, up, in_stride, out, N, n);
 }
 
 void mg_q8_0_rows_f32(const uint8_t* W, const uint8_t* act_img, float* C, int M, int N, int K, cudaStream_t s) {

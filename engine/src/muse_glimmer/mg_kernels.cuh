@@ -18,16 +18,16 @@ void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, flo
                 int M, int N, cudaStream_t s);
 
 /// Per-head RMS norm with weight w [D], then RoPE (interleaved pairs, theta_j = pos * base^(-2j/D)) when rope.
-/// x [M][H][D]; row m sits at position pos0 + m. Writes float to out_f32 [M][H][D] and/or half to the cache
+/// x: M rows x_stride floats apart, each [H][D]; row m sits at position pos0 + m. Writes float to out_f32 [M][H][D] and/or half to the cache
 /// out_h at slot (pos0 + m) % cap (cap 0: out_h is a plain [M][H][D] buffer); either may be null.
 ///
 /// Caches hold `cap` positions as a ring: position p lives in slot p % cap. A global layer's cap is the context
 /// length (no wrap); a sliding-window layer's is the window plus what one batch and a rollback need.
-void mg_head_norm_rope(const float* x, const float* w, float eps, bool rope, float base, int64_t pos0,
+void mg_head_norm_rope(const float* x, int x_stride, const float* w, float eps, bool rope, float base, int64_t pos0,
                        float* out_f32, __half* out_h, int cap, int M, int H, int D, cudaStream_t s);
 
-/// float [M][N] -> half, row m written to cache slot (pos0 + m) % cap.
-void mg_store_half(const float* x, __half* dst, int64_t pos0, int cap, int M, int N, cudaStream_t s);
+/// M rows of N floats, x_stride apart -> half, row m written to cache slot (pos0 + m) % cap.
+void mg_store_half(const float* x, int x_stride, __half* dst, int64_t pos0, int cap, int M, int N, cudaStream_t s);
 
 /// Causal attention for M query rows at positions pos0..pos0+M-1 against the cached keys / values
 /// (kc, vc: [cap][HKV][D] half rings). Query head h reads KV head h / (H / HKV). window > 0: a query at p sees
@@ -46,11 +46,11 @@ void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int ca
                      int M, int H, int HKV, int D, int64_t pos0, int window, float scale, cudaStream_t s);
 constexpr int kMgAdaptiveRows = 16;
 
-/// out = a * sigmoid(g), as BF16 for the next linear layer. a, g [n].
-void mg_gate_bf16(const float* a, const float* g, __nv_bfloat16* out, int64_t n, cudaStream_t s);
+/// out = a * sigmoid(g), as BF16 for the next linear layer. a, out [M][N]; g: M rows g_stride floats apart.
+void mg_gate_bf16(const float* a, const float* g, int g_stride, __nv_bfloat16* out, int M, int N, cudaStream_t s);
 
-/// out = silu(gate) * up, as BF16. [n].
-void mg_swiglu_bf16(const float* gate, const float* up, __nv_bfloat16* out, int64_t n, cudaStream_t s);
+/// out = silu(gate) * up, as BF16 [M][N]. gate, up: M rows in_stride floats apart.
+void mg_swiglu_bf16(const float* gate, const float* up, int in_stride, __nv_bfloat16* out, int M, int N, cudaStream_t s);
 
 /// Q8_0 weights [N][K] times M activation rows (7 <= M <= 16) by int8 dot products, for the small batches a
 /// drafter's verify pass makes: the weights are read once, at close to the rate of a single row.

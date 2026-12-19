@@ -54,35 +54,53 @@ MgEngine::~MgEngine() {
     if (stream_ != nullptr) cudaStreamDestroy(stream_);
 }
 
-bool MgEngine::load_linear(const NcGgufDir& g, const std::string& name, int n_in, int n_out, NcLinearWeight& w,
-                           std::string& err) {
-    const GgufTensorInfo* ti = g.find(name);
-    if (ti == nullptr) {
-        err = "missing tensor " + name;
-        return false;
+bool MgEngine::load_linear(const NcGgufDir& g, const std::vector<std::string>& names, const std::vector<int>& n_outs,
+                           int n_in, NcLinearWeight& w, std::string& err) {
+    size_t total = 0;
+    int rows = 0;
+    NcQuantType qt = NcQuantType::UNKNOWN;
+    for (size_t i = 0; i < names.size(); ++i) {
+        const GgufTensorInfo* ti = g.find(names[i]);
+        if (ti == nullptr) {
+            err = "missing tensor " + names[i];
+            return false;
+        }
+        if (!mg_is_matrix(*ti, n_in, n_outs[i])) {
+            err = "unexpected shape for " + names[i];
+            return false;
+        }
+        if (ti->qtype == NcQuantType::UNKNOWN) {
+            err = "unsupported weight format in " + names[i] + " (GGUF type " + std::to_string(ti->gguf_type) + ")";
+            return false;
+        }
+        if (i == 0) qt = ti->qtype;
+        if (ti->qtype != qt) {
+            err = names[i] + " and " + names[0] + " are stored in different formats; this engine needs them alike";
+            return false;
+        }
+        total += (size_t)ti->nbytes;
+        rows += n_outs[i];
     }
-    if (!mg_is_matrix(*ti, n_in, n_out)) {
-        err = "unexpected shape for " + name;
-        return false;
-    }
-    if (ti->qtype == NcQuantType::UNKNOWN) {
-        err = "unsupported weight format in " + name + " (GGUF type " + std::to_string(ti->gguf_type) + ")";
-        return false;
-    }
-    std::vector<uint8_t> host((size_t)ti->nbytes);
-    if (!g.read_tensor(name, host.data(), host.size(), err)) return false;
     uint8_t* dev = nullptr;
-    if (!dev_alloc(dev, host.size(), owned_, err, name.c_str())) return false;
-    if (cudaMemcpy(dev, host.data(), host.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
-        err = "upload failed for " + name;
-        return false;
+    if (!dev_alloc(dev, total, owned_, err, names[0].c_str())) return false;
+    size_t off = 0;
+    std::vector<uint8_t> host;
+    for (const std::string& name : names) {
+        const GgufTensorInfo* ti = g.find(name);
+        host.resize((size_t)ti->nbytes);
+        if (!g.read_tensor(name, host.data(), host.size(), err)) return false;
+        if (cudaMemcpy(dev + off, host.data(), host.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "upload failed for " + name;
+            return false;
+        }
+        off += host.size();
     }
-    weight_bytes_ += host.size();
+    weight_bytes_ += total;
     w = NcLinearWeight{};
-    w.qtype = ti->qtype;
-    w.N = n_out;
+    w.qtype = qt;
+    w.N = rows;
     w.K = n_in;
-    if (ti->qtype == NcQuantType::BF16) w.bf16 = reinterpret_cast<__nv_bfloat16*>(dev);
+    if (qt == NcQuantType::BF16) w.bf16 = reinterpret_cast<__nv_bfloat16*>(dev);
     else w.raw = dev;
     return true;
 }
@@ -140,7 +158,7 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
         cudaMemcpy(tok_embd_, host.data(), host.size(), cudaMemcpyHostToDevice);
         weight_bytes_ += host.size();
     }
-    if (!load_linear(g, "output.weight", E, cfg_.n_vocab, head_, err)) return false;
+    if (!load_linear(g, {"output.weight"}, {cfg_.n_vocab}, E, head_, err)) return false;
     if (!load_vec(g, "output_norm.weight", E, out_norm_, err)) return false;
 
     layers_.resize((size_t)cfg_.n_layer);
@@ -149,18 +167,15 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
         const std::string p = "blk." + std::to_string(il) + ".";
         if (!load_vec(g, p + "attn_norm.weight", E, l.attn_norm, err)) return false;
         if (!load_vec(g, p + "post_attention_norm.weight", E, l.post_attn_norm, err)) return false;
-        if (!load_linear(g, p + "attn_q.weight", E, Q, l.wq, err)) return false;
-        if (!load_linear(g, p + "attn_k.weight", E, KD, l.wk, err)) return false;
-        if (!load_linear(g, p + "attn_v.weight", E, KD, l.wv, err)) return false;
-        if (!load_linear(g, p + "attn_output.weight", Q, E, l.wo, err)) return false;
+        if (!load_linear(g, {p + "attn_q.weight", p + "attn_gate.weight", p + "attn_k.weight", p + "attn_v.weight"},
+                         {Q, Q, KD, KD}, E, l.w_in, err)) return false;
+        if (!load_linear(g, {p + "attn_output.weight"}, {E}, Q, l.wo, err)) return false;
         if (!load_vec(g, p + "attn_q_norm.weight", D, l.q_norm, err)) return false;
         if (!load_vec(g, p + "attn_k_norm.weight", D, l.k_norm, err)) return false;
-        if (!load_linear(g, p + "attn_gate.weight", E, Q, l.wgate, err)) return false;
         if (!load_vec(g, p + "ffn_norm.weight", E, l.ffn_norm, err)) return false;
         if (!load_vec(g, p + "post_ffw_norm.weight", E, l.post_ffn_norm, err)) return false;
-        if (!load_linear(g, p + "ffn_up.weight", E, F, l.ffn_up, err)) return false;
-        if (!load_linear(g, p + "ffn_gate.weight", E, F, l.ffn_gate, err)) return false;
-        if (!load_linear(g, p + "ffn_down.weight", F, E, l.ffn_down, err)) return false;
+        if (!load_linear(g, {p + "ffn_gate.weight", p + "ffn_up.weight"}, {F, F}, E, l.w_ff, err)) return false;
+        if (!load_linear(g, {p + "ffn_down.weight"}, {E}, F, l.ffn_down, err)) return false;
         l.cap = cfg_.is_swa[(size_t)il] != 0 ? swa_cap_ : ctx_cap;
         // zeroed: a masked key of a boundary tile must multiply a finite value
         if (!dev_alloc(l.kc, (size_t)l.cap * KD, owned_, err, "the key cache", true)) return false;
@@ -172,20 +187,19 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
     if (!dev_alloc(d_toks_, C, owned_, err, "work buffers")) return false;
     if (!dev_alloc(x_, C * E, owned_, err, "work buffers")) return false;
     if (!dev_alloc(h_bf_, C * E, owned_, err, "work buffers")) return false;
-    if (!dev_alloc(q_, C * Q, owned_, err, "work buffers")) return false;
-    if (!dev_alloc(kv_, C * KD, owned_, err, "work buffers")) return false;
+    const int NIN = 2 * Q + 2 * KD;
+    if (!dev_alloc(a_in_, C * NIN, owned_, err, "work buffers")) return false;
+    if (!attn_tc_ && !dev_alloc(q_, C * Q, owned_, err, "work buffers")) return false;
     if (attn_tc_) {
         if (!dev_alloc(qh_, C * Q, owned_, err, "work buffers")) return false;
         const size_t part = std::max(mg_attention_tc_scratch(chunk_, cfg_.n_head_kv, D),
                                      mg_attention_tc_scratch(std::min(chunk_, kMgAdaptiveRows), cfg_.n_head_kv, D));
         if (!dev_alloc(att_part_, part, owned_, err, "the attention scratch")) return false;
     }
-    if (!dev_alloc(g_, C * Q, owned_, err, "work buffers")) return false;
     if (!dev_alloc(att_, C * Q, owned_, err, "work buffers")) return false;
     if (!dev_alloc(att_bf_, C * Q, owned_, err, "work buffers")) return false;
     if (!dev_alloc(o_, C * E, owned_, err, "work buffers")) return false;
-    if (!dev_alloc(up_, C * F, owned_, err, "work buffers")) return false;
-    if (!dev_alloc(gate_, C * F, owned_, err, "work buffers")) return false;
+    if (!dev_alloc(a_ff_, C * 2 * F, owned_, err, "work buffers")) return false;
     if (!dev_alloc(ff_bf_, C * F, owned_, err, "work buffers")) return false;
 
     // attention scores: rows of one eval are attended in groups that fit this scratch
@@ -194,9 +208,8 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
     if (!dev_alloc(scores_, scores_elems_, owned_, err, "the attention scratch")) return false;
 
     // dense batches dequantize one matrix at a time into this scratch (the vocabulary head only ever sees small batches)
-    size_t max_nk = (size_t)F * E;
-    max_nk = std::max(max_nk, (size_t)Q * E);
-    lin_scratch_elems_ = max_nk + C * ((size_t)F + E);
+    const size_t max_nk = (size_t)2 * F * E;  // w_ff, the largest
+    lin_scratch_elems_ = max_nk + C * ((size_t)2 * F + E);
     if (!dev_alloc(lin_scratch_, lin_scratch_elems_, owned_, err, "the dequantize scratch")) return false;
     if (!dev_alloc(act_scratch_, strata::nemochonk::nc_act_img_col_bytes(std::max(F, std::max(E, Q))) * 16, owned_, err,
                    "the activation scratch")) return false;
@@ -231,6 +244,7 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
     }
     const int E = cfg_.n_embd, F = cfg_.n_ff, Q = cfg_.q_dim(), KD = cfg_.kv_dim(), D = cfg_.head_dim;
     const int H = cfg_.n_head, HKV = cfg_.n_head_kv;
+    const int NIN = 2 * Q + 2 * KD;
     const float att_scale = 1.0f / std::sqrt((float)D);
     const bool tc = attn_tc_ && !attn_ref_;
     cudaStream_t s = stream_;
@@ -251,18 +265,14 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         // attention
         mg_rmsnorm(x_, l.attn_norm, cfg_.rms_eps, nullptr, nullptr, h_bf_, n, E, s);
         mark(kStNorm);
-        linear(h_bf_, l.wq, q_, n);
-        linear(h_bf_, l.wgate, g_, n);
+        linear(h_bf_, l.w_in, a_in_, n);  // q | gate | k | v
         mark(kStLinAttn);
-        mg_head_norm_rope(q_, l.q_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, tc ? nullptr : q_, tc ? qh_ : nullptr, 0, n, H, D, s);
-        mark(kStHeadNorm);
-        linear(h_bf_, l.wk, kv_, n);
-        mark(kStLinAttn);
-        mg_head_norm_rope(kv_, l.k_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, nullptr, l.kc, l.cap, n, HKV, D, s);
-        mark(kStHeadNorm);
-        linear(h_bf_, l.wv, kv_, n);
-        mark(kStLinAttn);
-        mg_store_half(kv_, l.vc, n_past_, l.cap, n, KD, s);
+        const float* a_gate = a_in_ + Q;
+        const float* a_k = a_in_ + 2 * Q;
+        const float* a_v = a_in_ + 2 * Q + KD;
+        mg_head_norm_rope(a_in_, NIN, l.q_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, tc ? nullptr : q_, tc ? qh_ : nullptr, 0, n, H, D, s);
+        mg_head_norm_rope(a_k, NIN, l.k_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, nullptr, l.kc, l.cap, n, HKV, D, s);
+        mg_store_half(a_v, NIN, l.vc, n_past_, l.cap, n, KD, s);
         mark(kStHeadNorm);
 
         const int window = swa ? cfg_.n_swa : 0;
@@ -278,7 +288,7 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
             r0 += rows;
         }
         mark(kStAttention);
-        mg_gate_bf16(att_, g_, att_bf_, (int64_t)n * Q, s);
+        mg_gate_bf16(att_, a_gate, NIN, att_bf_, n, Q, s);
         mark(kStGate);
         linear(att_bf_, l.wo, o_, n);
         mark(kStLinOut);
@@ -287,10 +297,9 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         // feed-forward
         mg_rmsnorm(x_, l.ffn_norm, cfg_.rms_eps, nullptr, nullptr, h_bf_, n, E, s);
         mark(kStNorm);
-        linear(h_bf_, l.ffn_up, up_, n);
-        linear(h_bf_, l.ffn_gate, gate_, n);
+        linear(h_bf_, l.w_ff, a_ff_, n);  // gate | up
         mark(kStLinFfn);
-        mg_swiglu_bf16(gate_, up_, ff_bf_, (int64_t)n * F, s);
+        mg_swiglu_bf16(a_ff_, a_ff_ + F, 2 * F, ff_bf_, n, F, s);
         mark(kStSwiglu);
         linear(ff_bf_, l.ffn_down, o_, n);
         mark(kStLinDown);
