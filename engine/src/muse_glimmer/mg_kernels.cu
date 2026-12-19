@@ -50,6 +50,33 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
     return r;
 }
 
+// One block of 32 values of a Q8_1 activation image (the layout nc_quant_bf16_to_act_img writes: int8 values, then a
+// scale per block, then scale * sum per block). All 32 lanes of a warp call this together, each with its value
+// already rounded to BF16, so a kernel that ends in it gives the image the separate quantizer would give.
+__device__ __forceinline__ void emit_act_block(uint8_t* img_row, int K, size_t dsz, int blk, int lane, float v) {
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const bool live = amax >= 1e-30f;
+    const float id = live ? (127.0f / amax) : 0.0f;
+    const float r = fminf(127.0f, fmaxf(-127.0f, v * id));
+    const int q = __float2int_rn(r);
+    int sum_q = q;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+    reinterpret_cast<int8_t*>(img_row)[(blk << 5) + lane] = (int8_t)q;
+    if (lane == 0) {
+        const float d = live ? (amax / 127.0f) : 0.0f;
+        reinterpret_cast<float*>(img_row + K)[blk] = d;
+        reinterpret_cast<float*>(img_row + K + dsz)[blk] = d * (float)sum_q;
+    }
+}
+
+__device__ __forceinline__ float bf16_round(float v, __nv_bfloat16& b) {
+    b = __float2bfloat16(v);
+    return __bfloat162float(b);
+}
+
 __global__ void k_embed_q8(const uint8_t* table, const int32_t* toks, float* out, int K) {
     const int m = blockIdx.x;
     const uint8_t* row = table + (size_t)toks[m] * (size_t)(K >> 5) * 34u;
@@ -67,8 +94,37 @@ __global__ void k_embed_f32(const float* table, const int32_t* toks, float* out,
     for (int i = threadIdx.x; i < K; i += blockDim.x) out[(size_t)m * K + i] = row[i];
 }
 
+// x += rmsnorm(o) * w_post, then (w_next given) h = rmsnorm(x) * w_next as BF16 and / or an activation image:
+// the end of one sub-block and the start of the next in one launch. N must be a multiple of 32 for the image.
+__global__ void k_post_norm(const float* o, const float* w_post, float eps_post, float* x, const float* w_next,
+                            float eps_next, __nv_bfloat16* out_bf16, uint8_t* act, int N, size_t cs, size_t dsz) {
+    __shared__ float sh[32];
+    const size_t base = (size_t)blockIdx.x * N;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        const float v = o[base + i];
+        ss = fmaf(v, v, ss);
+    }
+    const float rs = rsqrtf(block_sum(ss, sh) / (float)N + eps_post);
+    float ss2 = 0.0f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        const float xn = x[base + i] + o[base + i] * rs * w_post[i];
+        x[base + i] = xn;
+        ss2 = fmaf(xn, xn, ss2);
+    }
+    if (w_next == nullptr) return;
+    const float rs2 = rsqrtf(block_sum(ss2, sh) / (float)N + eps_next);
+    const int lane = threadIdx.x & 31;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        __nv_bfloat16 b;
+        const float h = bf16_round(x[base + i] * rs2 * w_next[i], b);
+        if (out_bf16 != nullptr) out_bf16[base + i] = b;
+        if (act != nullptr) emit_act_block(act + (size_t)blockIdx.x * cs, N, dsz, i >> 5, lane, h);
+    }
+}
+
 __global__ void k_rmsnorm(const float* x, const float* w, float eps, const float* add, float* out_f32,
-                          __nv_bfloat16* out_bf16, int N) {
+                          __nv_bfloat16* out_bf16, uint8_t* act, int N, size_t cs, size_t dsz) {
     __shared__ float sh[32];
     const size_t base = (size_t)blockIdx.x * N;
     float ss = 0.0f;
@@ -81,8 +137,11 @@ __global__ void k_rmsnorm(const float* x, const float* w, float eps, const float
     for (int i = threadIdx.x; i < N; i += blockDim.x) {
         float y = x[base + i] * rs;
         if (w != nullptr) y *= w[i];
-        if (out_bf16 != nullptr) out_bf16[base + i] = __float2bfloat16(y);
+        __nv_bfloat16 b;
+        const float yb = bf16_round(y, b);
+        if (out_bf16 != nullptr) out_bf16[base + i] = b;
         if (out_f32 != nullptr) out_f32[base + i] = add != nullptr ? add[base + i] + y : y;
+        if (act != nullptr) emit_act_block(act + (size_t)blockIdx.x * cs, N, dsz, i >> 5, threadIdx.x & 31, yb);
     }
 }
 
@@ -116,6 +175,42 @@ __global__ void k_head_norm_rope(const float* x, int x_stride, const float* w, f
 }
 
 // Row m of x (rows x_stride apart, N values each) goes to cache slot (pos0 + m) % cap.
+// Query heads, key heads and values of one layer in one launch. Per row there are H + HKV blocks of D threads:
+// the first H norm (and rotate) a query head into qh [M][H][D]; the others norm a key head into the key cache
+// and copy the matching value head into the value cache (slot (pos0 + m) % cap).
+// a: M rows a_stride apart, holding q at 0, k at k_off, v at v_off.
+__global__ void k_qk_norm(const float* a, int a_stride, int k_off, int v_off, const float* wq, const float* wk,
+                          float eps, int rope, float base, long long pos0, __half* qh, __half* kc, __half* vc,
+                          int H, int HKV, int D, int cap) {
+    __shared__ float sh[32];
+    __shared__ float val[256];
+    const int per = H + HKV;
+    const int m = blockIdx.x / per, bi = blockIdx.x % per;
+    const bool is_q = bi < H;
+    const int head = is_q ? bi : bi - H;
+    const int i = threadIdx.x;
+    const float* row = a + (size_t)m * a_stride;
+    const float v = row[(is_q ? 0 : k_off) + (size_t)head * D + i];
+    const float rs = rsqrtf(block_sum(v * v, sh) / (float)D + eps);
+    val[i] = v * rs * (is_q ? wq[i] : wk[i]);
+    __syncthreads();
+    float y = val[i];
+    if (rope) {
+        const float theta = (float)(pos0 + m) * powf(base, -2.0f * (float)(i >> 1) / (float)D);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        const float x0 = val[i & ~1], x1 = val[i | 1];
+        y = (i & 1) ? fmaf(x0, sn, x1 * cs) : fmaf(-x1, sn, x0 * cs);
+    }
+    if (is_q) {
+        qh[((size_t)m * H + head) * D + i] = __float2half(y);
+    } else {
+        const size_t slot = ((size_t)((pos0 + m) % cap) * HKV + head) * D + i;
+        kc[slot] = __float2half(y);
+        vc[slot] = __float2half(row[v_off + (size_t)head * D + i]);
+    }
+}
+
 __global__ void k_store_half(const float* x, int x_stride, __half* dst, long long pos0, int N, int cap, long long n) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -312,9 +407,11 @@ __global__ void __launch_bounds__(128) k_attn_tc(const __half* __restrict__ q, c
     }
 }
 
-// One block per (row, query head), D threads: join the splits and normalise.
+// One block per (row, query head), D threads: join the splits and normalise; then, when a gate is given, multiply
+// by sigmoid(gate) and write the result as BF16 and / or as an activation image for the output matrix.
 __global__ void k_attn_tc_merge(const float* __restrict__ part, float* __restrict__ out, int H, int HKV, int D,
-                                int splits) {
+                                int splits, const float* __restrict__ gate, int gate_stride,
+                                __nv_bfloat16* __restrict__ out_bf16, uint8_t* __restrict__ act, size_t cs, size_t dsz) {
     const int PS = 16 * D + 32;
     const int m = blockIdx.x / H, hq = blockIdx.x % H;
     const int g = hq >> 4, h = hq & 15;
@@ -329,7 +426,15 @@ __global__ void k_attn_tc_merge(const float* __restrict__ part, float* __restric
         l = fmaf(ps[16 * D + 16 + h], w, l);
         acc = fmaf(ps[h * D + d], w, acc);
     }
-    out[(size_t)blockIdx.x * D + d] = acc / l;
+    const float r = acc / l;
+    if (out != nullptr) out[(size_t)blockIdx.x * D + d] = r;
+    if (gate != nullptr) {
+        const float gv = gate[(size_t)m * gate_stride + (size_t)hq * D + d];
+        __nv_bfloat16 b;
+        const float gb = bf16_round(r / (1.0f + expf(-gv)), b);
+        if (out_bf16 != nullptr) out_bf16[(size_t)blockIdx.x * D + d] = b;
+        if (act != nullptr) emit_act_block(act + (size_t)m * cs, H * D, dsz, (hq * D + d) >> 5, d & 31, gb);
+    }
 }
 
 // a, out: [M][N] dense; g: rows g_stride apart.
@@ -341,14 +446,19 @@ __global__ void k_gate_bf16(const float* a, const float* g, int g_stride, __nv_b
     }
 }
 
-// gate, up: rows in_stride apart; out [M][N] dense.
-__global__ void k_swiglu_bf16(const float* gate, const float* up, int in_stride, __nv_bfloat16* out, int N, long long n) {
+// gate, up: rows in_stride apart; out [M][N] dense. With an image, N must be a multiple of the block size (256).
+__global__ void k_swiglu_bf16(const float* gate, const float* up, int in_stride, __nv_bfloat16* out, uint8_t* act,
+                              int N, long long n, size_t cs, size_t dsz) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const long long m = i / N;
-        const size_t o = (size_t)m * in_stride + (size_t)(i - m * N);
+        const int c = (int)(i - m * N);
+        const size_t o = (size_t)m * in_stride + (size_t)c;
         const float g = gate[o];
-        out[i] = __float2bfloat16(g / (1.0f + expf(-g)) * up[o]);
+        __nv_bfloat16 b;
+        const float v = bf16_round(g / (1.0f + expf(-g)) * up[o], b);
+        if (out != nullptr) out[i] = b;
+        if (act != nullptr) emit_act_block(act + (size_t)m * cs, N, dsz, c >> 5, threadIdx.x & 31, v);
     }
 }
 
@@ -448,8 +558,22 @@ void mg_embed(const uint8_t* table, bool q8_0, const int32_t* toks, float* out, 
 }
 
 void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, float* out_f32, __nv_bfloat16* out_bf16,
-                int M, int N, cudaStream_t s) {
-    k_rmsnorm<<<M, 256, 0, s>>>(x, w, eps, add, out_f32, out_bf16, N);
+                int M, int N, cudaStream_t s, uint8_t* act) {
+    k_rmsnorm<<<M, 256, 0, s>>>(x, w, eps, add, out_f32, out_bf16, act, N, strata::nemochonk::nc_act_img_col_bytes(N),
+                                strata::nemochonk::nc_act_img_dsz(N));
+}
+
+void mg_post_norm(const float* o, const float* w_post, float eps_post, float* x, const float* w_next, float eps_next,
+                  __nv_bfloat16* out_bf16, uint8_t* act, int M, int N, cudaStream_t s) {
+    k_post_norm<<<M, 256, 0, s>>>(o, w_post, eps_post, x, w_next, eps_next, out_bf16, act, N,
+                                  strata::nemochonk::nc_act_img_col_bytes(N), strata::nemochonk::nc_act_img_dsz(N));
+}
+
+void mg_qk_norm(const float* a, int a_stride, int k_off, int v_off, const float* wq, const float* wk, float eps,
+                bool rope, float base, int64_t pos0, __half* qh, __half* kc, __half* vc, int cap, int M, int H, int HKV,
+                int D, cudaStream_t s) {
+    k_qk_norm<<<M * (H + HKV), D, 0, s>>>(a, a_stride, k_off, v_off, wq, wk, eps, rope ? 1 : 0, base, (long long)pos0,
+                                          qh, kc, vc, H, HKV, D, cap);
 }
 
 void mg_head_norm_rope(const float* x, int x_stride, const float* w, float eps, bool rope, float base, int64_t pos0,
@@ -478,7 +602,8 @@ size_t mg_attention_tc_scratch(int M, int HKV, int D) {
 }
 
 void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int cap, float* out, float* part,
-                     int M, int H, int HKV, int D, int64_t pos0, int window, float scale, cudaStream_t s) {
+                     int M, int H, int HKV, int D, int64_t pos0, int window, float scale, cudaStream_t s,
+                     const float* gate, int gate_stride, __nv_bfloat16* out_bf16, uint8_t* act) {
     const int adaptive = M <= kMgAdaptiveRows ? 1 : 0;
     int splits = 1;
     if (adaptive) {
@@ -491,7 +616,9 @@ void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int ca
     const unsigned blocks = (unsigned)((items + 3) / 4);
     if (D == 128) k_attn_tc<8><<<blocks, 128, 0, s>>>(q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale);
     else k_attn_tc<2><<<blocks, 128, 0, s>>>(q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale);
-    k_attn_tc_merge<<<M * H, D, 0, s>>>(part, out, H, HKV, D, splits);
+    k_attn_tc_merge<<<M * H, D, 0, s>>>(part, out, H, HKV, D, splits, gate, gate_stride, out_bf16, act,
+                                        strata::nemochonk::nc_act_img_col_bytes(H * D),
+                                        strata::nemochonk::nc_act_img_dsz(H * D));
 }
 
 void mg_gate_bf16(const float* a, const float* g, int g_stride, __nv_bfloat16* out, int M, int N, cudaStream_t s) {
@@ -499,9 +626,12 @@ void mg_gate_bf16(const float* a, const float* g, int g_stride, __nv_bfloat16* o
     k_gate_bf16<<<grid_for(n, 256), 256, 0, s>>>(a, g, g_stride, out, N, n);
 }
 
-void mg_swiglu_bf16(const float* gate, const float* up, int in_stride, __nv_bfloat16* out, int M, int N, cudaStream_t s) {
+void mg_swiglu_bf16(const float* gate, const float* up, int in_stride, __nv_bfloat16* out, int M, int N, cudaStream_t s,
+                    uint8_t* act) {
     const long long n = (long long)M * N;
-    k_swiglu_bf16<<<grid_for(n, 256), 256, 0, s>>>(gate, up, in_stride, out, N, n);
+    k_swiglu_bf16<<<grid_for(n, 256), 256, 0, s>>>(gate, up, in_stride, out, act, N, n,
+                                                   strata::nemochonk::nc_act_img_col_bytes(N),
+                                                   strata::nemochonk::nc_act_img_dsz(N));
 }
 
 void mg_q8_0_rows_f32(const uint8_t* W, const uint8_t* act_img, float* C, int M, int N, int K, cudaStream_t s) {

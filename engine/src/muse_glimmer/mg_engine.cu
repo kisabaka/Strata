@@ -96,6 +96,7 @@ bool MgEngine::load_linear(const NcGgufDir& g, const std::vector<std::string>& n
         off += host.size();
     }
     weight_bytes_ += total;
+    if (qt != NcQuantType::Q8_0) all_q8_ = false;
     w = NcLinearWeight{};
     w.qtype = qt;
     w.N = rows;
@@ -227,6 +228,12 @@ void MgEngine::linear(const __nv_bfloat16* a, const NcLinearWeight& w, float* c,
     strata::nemochonk::nc_linear_f32(cublas_, a, w, c, m, lin_scratch_, stream_, nullptr, act_scratch_, lin_scratch_elems_);
 }
 
+// The same for rows that already are an activation image (at most kMgQ8RowsMax of them).
+void MgEngine::linear_img(const uint8_t* img, const NcLinearWeight& w, float* c, int m) {
+    if (m > kSmallRows) mg_q8_0_rows_f32(w.raw, img, c, m, w.N, w.K, stream_);
+    else strata::nemochonk::nc_linear_f32(cublas_, nullptr, w, c, m, lin_scratch_, stream_, img, act_scratch_, lin_scratch_elems_);
+}
+
 bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& err) {
     if (n <= 0 || n > chunk_) {
         err = "eval takes 1.." + std::to_string(chunk_) + " tokens";
@@ -253,69 +260,87 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         cudaStreamSynchronize(s);
         stage_t0_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
+    // Small batches (decode, verify) of Q8_0 files run on int8 products: every stage that feeds a matrix writes
+    // the Q8_1 activation image itself, so a layer is 10 launches. Larger batches pass BF16 to the dense path.
+    const bool img = tc && n <= kMgQ8RowsMax && all_q8_ && (E % 256) == 0 && (F % 256) == 0 && (Q % 256) == 0;
+    uint8_t* act = img ? act_scratch_ : nullptr;
+    __nv_bfloat16* hb = img ? nullptr : h_bf_;
+    auto run = [&](const NcLinearWeight& w, const __nv_bfloat16* a_bf, float* c) {
+        if (img) linear_img(act_scratch_, w, c, n);
+        else linear(a_bf, w, c, n);
+    };
+
     cudaMemcpyAsync(d_toks_, toks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     mg_embed(tok_embd_, tok_embd_q8_, d_toks_, o_, n, E, s);
     mg_rmsnorm(o_, nullptr, cfg_.rms_eps, nullptr, x_, nullptr, n, E, s);
+    mg_rmsnorm(x_, layers_[0].attn_norm, cfg_.rms_eps, nullptr, nullptr, hb, n, E, s, act);
     mark(kStEmbed);
 
+    const bool want_logits = logits_rows > 0;
     for (int il = 0; il < cfg_.n_layer; ++il) {
         const MgLayer& l = layers_[(size_t)il];
         const bool swa = cfg_.is_swa[(size_t)il] != 0;
-
-        // attention
-        mg_rmsnorm(x_, l.attn_norm, cfg_.rms_eps, nullptr, nullptr, h_bf_, n, E, s);
-        mark(kStNorm);
-        linear(h_bf_, l.w_in, a_in_, n);  // q | gate | k | v
-        mark(kStLinAttn);
-        const float* a_gate = a_in_ + Q;
-        const float* a_k = a_in_ + 2 * Q;
-        const float* a_v = a_in_ + 2 * Q + KD;
-        mg_head_norm_rope(a_in_, NIN, l.q_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, tc ? nullptr : q_, tc ? qh_ : nullptr, 0, n, H, D, s);
-        mg_head_norm_rope(a_k, NIN, l.k_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, nullptr, l.kc, l.cap, n, HKV, D, s);
-        mg_store_half(a_v, NIN, l.vc, n_past_, l.cap, n, KD, s);
-        mark(kStHeadNorm);
-
         const int window = swa ? cfg_.n_swa : 0;
-        if (tc) mg_attention_tc(qh_, l.kc, l.vc, l.cap, att_, att_part_, n, H, HKV, D, n_past_, window, att_scale, s);
-        for (int r0 = tc ? n : 0; r0 < n;) {
-            // rows r0.. as long as their score rows fit the scratch
-            const int64_t last_all = n_past_ + n - 1;
-            const size_t keys = (size_t)(window > 0 ? std::min<int64_t>(last_all + 1, window) : last_all + 1);
-            const int fit = (int)std::max<size_t>(1, scores_elems_ / ((size_t)H * keys));
-            const int rows = std::min(n - r0, fit);
-            mg_attention(q_ + (size_t)r0 * Q, l.kc, l.vc, l.cap, att_ + (size_t)r0 * Q, scores_, rows, H, HKV, D,
-                         n_past_ + r0, window, att_scale, s);
-            r0 += rows;
+        const float* a_gate = a_in_ + Q;
+
+        // attention: the normed input is in hb / act
+        run(l.w_in, h_bf_, a_in_);  // q | gate | k | v
+        mark(kStLinAttn);
+        if (tc) {
+            mg_qk_norm(a_in_, NIN, 2 * Q, 2 * Q + KD, l.q_norm, l.k_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_,
+                       qh_, l.kc, l.vc, l.cap, n, H, HKV, D, s);
+            mark(kStHeadNorm);
+            mg_attention_tc(qh_, l.kc, l.vc, l.cap, nullptr, att_part_, n, H, HKV, D, n_past_, window, att_scale, s,
+                            a_gate, NIN, img ? nullptr : att_bf_, act);
+            mark(kStAttention);
+        } else {
+            mg_head_norm_rope(a_in_, NIN, l.q_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, q_, nullptr, 0, n, H, D, s);
+            mg_head_norm_rope(a_in_ + 2 * Q, NIN, l.k_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, nullptr, l.kc, l.cap, n, HKV, D, s);
+            mg_store_half(a_in_ + 2 * Q + KD, NIN, l.vc, n_past_, l.cap, n, KD, s);
+            mark(kStHeadNorm);
+            for (int r0 = 0; r0 < n;) {
+                // rows r0.. as long as their score rows fit the scratch
+                const int64_t last_all = n_past_ + n - 1;
+                const size_t keys = (size_t)(window > 0 ? std::min<int64_t>(last_all + 1, window) : last_all + 1);
+                const int fit = (int)std::max<size_t>(1, scores_elems_ / ((size_t)H * keys));
+                const int rows = std::min(n - r0, fit);
+                mg_attention(q_ + (size_t)r0 * Q, l.kc, l.vc, l.cap, att_ + (size_t)r0 * Q, scores_, rows, H, HKV, D,
+                             n_past_ + r0, window, att_scale, s);
+                r0 += rows;
+            }
+            mark(kStAttention);
+            mg_gate_bf16(att_, a_gate, NIN, att_bf_, n, Q, s);
+            mark(kStGate);
         }
-        mark(kStAttention);
-        mg_gate_bf16(att_, a_gate, NIN, att_bf_, n, Q, s);
-        mark(kStGate);
-        linear(att_bf_, l.wo, o_, n);
+        run(l.wo, att_bf_, o_);
         mark(kStLinOut);
-        mg_rmsnorm(o_, l.post_attn_norm, cfg_.post_eps, x_, x_, nullptr, n, E, s);
 
         // feed-forward
-        mg_rmsnorm(x_, l.ffn_norm, cfg_.rms_eps, nullptr, nullptr, h_bf_, n, E, s);
+        mg_post_norm(o_, l.post_attn_norm, cfg_.post_eps, x_, l.ffn_norm, cfg_.rms_eps, hb, act, n, E, s);
         mark(kStNorm);
-        linear(h_bf_, l.w_ff, a_ff_, n);  // gate | up
+        run(l.w_ff, h_bf_, a_ff_);  // gate | up
         mark(kStLinFfn);
-        mg_swiglu_bf16(a_ff_, a_ff_ + F, 2 * F, ff_bf_, n, F, s);
+        mg_swiglu_bf16(a_ff_, a_ff_ + F, 2 * F, img ? nullptr : ff_bf_, n, F, s, act);
         mark(kStSwiglu);
-        linear(ff_bf_, l.ffn_down, o_, n);
+        run(l.ffn_down, ff_bf_, o_);
         mark(kStLinDown);
-        mg_rmsnorm(o_, l.post_ffn_norm, cfg_.post_eps, x_, x_, nullptr, n, E, s);
+        // ... and the norm that starts the next layer, or the output norm after the last one
+        const bool last = il + 1 == cfg_.n_layer;
+        const float* w_next = last ? (want_logits ? out_norm_ : nullptr) : layers_[(size_t)il + 1].attn_norm;
+        mg_post_norm(o_, l.post_ffn_norm, cfg_.post_eps, x_, w_next, cfg_.rms_eps, hb, act, n, E, s);
         mark(kStNorm);
     }
 
     logits_.clear();
-    if (logits_rows > 0) {
+    if (want_logits) {
         const int rows = std::min(logits_rows, n);
         const int first = n - rows;
-        mg_rmsnorm(x_, out_norm_, cfg_.rms_eps, nullptr, nullptr, h_bf_, n, E, s);
         logits_.resize((size_t)rows * cfg_.n_vocab);
+        const size_t cs = strata::nemochonk::nc_act_img_col_bytes(E);
         for (int r = 0; r < rows; r += kLogitRows) {
             const int m = std::min(kLogitRows, rows - r);
-            linear(h_bf_ + (size_t)(first + r) * E, head_, d_logits_, m);
+            if (img) linear_img(act_scratch_ + (size_t)(first + r) * cs, head_, d_logits_, m);
+            else linear(h_bf_ + (size_t)(first + r) * E, head_, d_logits_, m);
             mg_logit_finish(d_logits_, cfg_.logit_scale, cfg_.softcap, (int64_t)m * cfg_.n_vocab, s);
             cudaMemcpyAsync(logits_.data() + (size_t)r * cfg_.n_vocab, d_logits_, (size_t)m * cfg_.n_vocab * sizeof(float),
                             cudaMemcpyDeviceToHost, s);

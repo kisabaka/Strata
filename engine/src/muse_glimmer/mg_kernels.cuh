@@ -14,8 +14,22 @@ void mg_embed(const uint8_t* table, bool q8_0, const int32_t* toks, float* out, 
 
 /// RMS norm of each row of x [M][N]: y = x / sqrt(mean(x^2) + eps) * w (w null: no weight).
 /// Writes add + y to out_f32 (add null: y alone; out_f32 may alias add) and/or y to out_bf16; either may be null.
+/// act (optional): also write y, rounded to BF16, as a Q8_1 activation image (the layout of
+/// nc_quant_bf16_to_act_img, one row per image column); N must then be a multiple of 32.
 void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, float* out_f32, __nv_bfloat16* out_bf16,
-                int M, int N, cudaStream_t s);
+                int M, int N, cudaStream_t s, uint8_t* act = nullptr);
+
+/// The end of one sub-block and the start of the next in one launch: x += rmsnorm(o) * w_post, then, when w_next
+/// is given, h = rmsnorm(x) * w_next written as BF16 and / or as an activation image (either may be null).
+void mg_post_norm(const float* o, const float* w_post, float eps_post, float* x, const float* w_next, float eps_next,
+                  __nv_bfloat16* out_bf16, uint8_t* act, int M, int N, cudaStream_t s);
+
+/// Query heads, key heads and values of one layer in one launch: per-head norm (and RoPE) of the queries into
+/// qh [M][H][D] half, of the keys into the key cache, and the values copied into the value cache.
+/// a: M rows a_stride floats apart, with the queries at 0, the keys at k_off and the values at v_off.
+void mg_qk_norm(const float* a, int a_stride, int k_off, int v_off, const float* wq, const float* wk, float eps,
+                bool rope, float base, int64_t pos0, __half* qh, __half* kc, __half* vc, int cap, int M, int H, int HKV,
+                int D, cudaStream_t s);
 
 /// Per-head RMS norm with weight w [D], then RoPE (interleaved pairs, theta_j = pos * base^(-2j/D)) when rope.
 /// x: M rows x_stride floats apart, each [H][D]; row m sits at position pos0 + m. Writes float to out_f32 [M][H][D] and/or half to the cache
@@ -42,15 +56,21 @@ void mg_attention(const float* q, const __half* kc, const __half* vc, int cap, f
 /// floats. A row in a batch of at most kMgAdaptiveRows gives the same bits whatever the batch.
 bool mg_attention_tc_ok(int H, int HKV, int D);
 size_t mg_attention_tc_scratch(int M, int HKV, int D);
+/// gate (optional; M rows gate_stride floats apart): also write out * sigmoid(gate) as BF16 [M][H * D] and / or
+/// as an activation image; `out` may then be null.
 void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int cap, float* out, float* part,
-                     int M, int H, int HKV, int D, int64_t pos0, int window, float scale, cudaStream_t s);
+                     int M, int H, int HKV, int D, int64_t pos0, int window, float scale, cudaStream_t s,
+                     const float* gate = nullptr, int gate_stride = 0, __nv_bfloat16* out_bf16 = nullptr,
+                     uint8_t* act = nullptr);
 constexpr int kMgAdaptiveRows = 16;
 
 /// out = a * sigmoid(g), as BF16 for the next linear layer. a, out [M][N]; g: M rows g_stride floats apart.
 void mg_gate_bf16(const float* a, const float* g, int g_stride, __nv_bfloat16* out, int M, int N, cudaStream_t s);
 
 /// out = silu(gate) * up, as BF16 [M][N]. gate, up: M rows in_stride floats apart.
-void mg_swiglu_bf16(const float* gate, const float* up, int in_stride, __nv_bfloat16* out, int M, int N, cudaStream_t s);
+/// act (optional): also as an activation image; N must then be a multiple of 256. `out` may then be null.
+void mg_swiglu_bf16(const float* gate, const float* up, int in_stride, __nv_bfloat16* out, int M, int N, cudaStream_t s,
+                    uint8_t* act = nullptr);
 
 /// Q8_0 weights [N][K] times M activation rows (7 <= M <= 16) by int8 dot products, for the small batches a
 /// drafter's verify pass makes: the weights are read once, at close to the rate of a single row.

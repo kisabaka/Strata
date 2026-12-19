@@ -81,6 +81,7 @@ class MgEngine {
                      const std::vector<int>& n_outs, int n_in, strata::nemochonk::NcLinearWeight& w, std::string& err);
     bool load_vec(const strata::nemochonk::NcGgufDir& g, const std::string& name, int n, float*& dst, std::string& err);
     void linear(const __nv_bfloat16* a, const strata::nemochonk::NcLinearWeight& w, float* c, int m);
+    void linear_img(const uint8_t* img, const strata::nemochonk::NcLinearWeight& w, float* c, int m);
 
     MgConfig cfg_;
     int device_ = 0;
@@ -125,6 +126,7 @@ class MgEngine {
     std::vector<float> logits_;
 
     bool attn_ref_ = false;
+    bool all_q8_ = true;   ///< every matrix is Q8_0: small batches can run on activation images end to end
     bool profile_ = false;
     double stage_ms_[kStCount] = {};
     double stage_t0_ = 0.0;
