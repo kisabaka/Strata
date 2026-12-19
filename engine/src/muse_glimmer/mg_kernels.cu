@@ -662,17 +662,22 @@ size_t act_cs(int K) { return g_act_q81 ? (size_t)(K / 32) * 36 : strata::nemoch
 size_t act_dsz(int K) { return g_act_q81 ? 0 : strata::nemochonk::nc_act_img_dsz(K); }
 }  // namespace
 
+// Threads per row of the norm kernels. A thread walks its share of the row one value at a time, so with few rows
+// (decode, a drafter's check) the kernel's time is that walk: 1024 threads make it a quarter as long. With many
+// rows the device is full either way and smaller blocks pack better.
+inline int norm_threads(int M) { return M <= 64 ? 1024 : 256; }
+
 void mg_set_act_q81(bool on) { g_act_q81 = on; }
 size_t mg_act_col_bytes(int K) { return act_cs(K); }
 
 void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, float* out_f32, __nv_bfloat16* out_bf16,
                 int M, int N, cudaStream_t s, uint8_t* act) {
-    k_rmsnorm<<<M, 256, 0, s>>>(x, w, eps, add, out_f32, out_bf16, act, N, act_cs(N), act_dsz(N));
+    k_rmsnorm<<<M, norm_threads(M), 0, s>>>(x, w, eps, add, out_f32, out_bf16, act, N, act_cs(N), act_dsz(N));
 }
 
 void mg_post_norm(const float* o, const float* w_post, float eps_post, float* x, const float* w_next, float eps_next,
                   __nv_bfloat16* out_bf16, uint8_t* act, int M, int N, cudaStream_t s) {
-    k_post_norm<<<M, 256, 0, s>>>(o, w_post, eps_post, x, w_next, eps_next, out_bf16, act, N,
+    k_post_norm<<<M, norm_threads(M), 0, s>>>(o, w_post, eps_post, x, w_next, eps_next, out_bf16, act, N,
                                   act_cs(N), act_dsz(N));
 }
 
