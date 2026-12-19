@@ -53,10 +53,30 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
 // One block of 32 values of a Q8_1 activation image (the layout nc_quant_bf16_to_act_img writes: int8 values, then a
 // scale per block, then scale * sum per block). All 32 lanes of a warp call this together, each with its value
 // already rounded to BF16, so a kernel that ends in it gives the image the separate quantizer would give.
+//
+// dsz == 0 selects the other layout, the Q8_1 blocks Strata's main kernels read (dense_i8_tc_mmvq): 36 bytes per
+// block, an FP16 scale, an FP16 sum of the values, then the 32 int8 values. The values are quantized with the
+// scale as stored, so value = q * scale holds to rounding.
 __device__ __forceinline__ void emit_act_block(uint8_t* img_row, int K, size_t dsz, int blk, int lane, float v) {
     float amax = fabsf(v);
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    if (dsz == 0) {
+        const __half dh = __float2half(fminf(amax / 127.0f, 65504.0f));
+        const float d = __half2float(dh);
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        const int q = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, v * id)));
+        float sum = v;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        uint8_t* b = img_row + (size_t)blk * 36;
+        reinterpret_cast<int8_t*>(b)[4 + lane] = (int8_t)q;
+        if (lane == 0) {
+            reinterpret_cast<__half*>(b)[0] = dh;
+            reinterpret_cast<__half*>(b)[1] = __float2half(fminf(65504.0f, fmaxf(-65504.0f, sum)));
+        }
+        return;
+    }
     const bool live = amax >= 1e-30f;
     const float id = live ? (127.0f / amax) : 0.0f;
     const float r = fminf(127.0f, fmaxf(-127.0f, v * id));
@@ -557,16 +577,24 @@ void mg_embed(const uint8_t* table, bool q8_0, const int32_t* toks, float* out, 
     else k_embed_f32<<<M, 256, 0, s>>>(reinterpret_cast<const float*>(table), toks, out, K);
 }
 
+namespace {
+bool g_act_q81 = false;
+size_t act_cs(int K) { return g_act_q81 ? (size_t)(K / 32) * 36 : strata::nemochonk::nc_act_img_col_bytes(K); }
+size_t act_dsz(int K) { return g_act_q81 ? 0 : strata::nemochonk::nc_act_img_dsz(K); }
+}  // namespace
+
+void mg_set_act_q81(bool on) { g_act_q81 = on; }
+size_t mg_act_col_bytes(int K) { return act_cs(K); }
+
 void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, float* out_f32, __nv_bfloat16* out_bf16,
                 int M, int N, cudaStream_t s, uint8_t* act) {
-    k_rmsnorm<<<M, 256, 0, s>>>(x, w, eps, add, out_f32, out_bf16, act, N, strata::nemochonk::nc_act_img_col_bytes(N),
-                                strata::nemochonk::nc_act_img_dsz(N));
+    k_rmsnorm<<<M, 256, 0, s>>>(x, w, eps, add, out_f32, out_bf16, act, N, act_cs(N), act_dsz(N));
 }
 
 void mg_post_norm(const float* o, const float* w_post, float eps_post, float* x, const float* w_next, float eps_next,
                   __nv_bfloat16* out_bf16, uint8_t* act, int M, int N, cudaStream_t s) {
     k_post_norm<<<M, 256, 0, s>>>(o, w_post, eps_post, x, w_next, eps_next, out_bf16, act, N,
-                                  strata::nemochonk::nc_act_img_col_bytes(N), strata::nemochonk::nc_act_img_dsz(N));
+                                  act_cs(N), act_dsz(N));
 }
 
 void mg_qk_norm(const float* a, int a_stride, int k_off, int v_off, const float* wq, const float* wk, float eps,
@@ -617,8 +645,7 @@ void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int ca
     if (D == 128) k_attn_tc<8><<<blocks, 128, 0, s>>>(q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale);
     else k_attn_tc<2><<<blocks, 128, 0, s>>>(q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale);
     k_attn_tc_merge<<<M * H, D, 0, s>>>(part, out, H, HKV, D, splits, gate, gate_stride, out_bf16, act,
-                                        strata::nemochonk::nc_act_img_col_bytes(H * D),
-                                        strata::nemochonk::nc_act_img_dsz(H * D));
+                                        act_cs(H * D), act_dsz(H * D));
 }
 
 void mg_gate_bf16(const float* a, const float* g, int g_stride, __nv_bfloat16* out, int M, int N, cudaStream_t s) {
@@ -630,8 +657,7 @@ void mg_swiglu_bf16(const float* gate, const float* up, int in_stride, __nv_bflo
                     uint8_t* act) {
     const long long n = (long long)M * N;
     k_swiglu_bf16<<<grid_for(n, 256), 256, 0, s>>>(gate, up, in_stride, out, act, N, n,
-                                                   strata::nemochonk::nc_act_img_col_bytes(N),
-                                                   strata::nemochonk::nc_act_img_dsz(N));
+                                                   act_cs(N), act_dsz(N));
 }
 
 void mg_q8_0_rows_f32(const uint8_t* W, const uint8_t* act_img, float* C, int M, int N, int K, cudaStream_t s) {

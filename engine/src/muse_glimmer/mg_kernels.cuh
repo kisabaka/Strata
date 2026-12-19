@@ -14,6 +14,13 @@ void mg_embed(const uint8_t* table, bool q8_0, const int32_t* toks, float* out, 
 
 /// RMS norm of each row of x [M][N]: y = x / sqrt(mean(x^2) + eps) * w (w null: no weight).
 /// Writes add + y to out_f32 (add null: y alone; out_f32 may alias add) and/or y to out_bf16; either may be null.
+/// Which layout the `act` outputs below are written in. false (default): NemoChonk's activation image, for its row
+/// kernels and mg_q8_0_rows_f32. true: the 36-byte Q8_1 blocks of Strata's main kernels (dense_i8_tc_mmvq).
+/// Process-wide; set once after load.
+void mg_set_act_q81(bool on);
+/// Bytes one row of K values takes in the current layout.
+size_t mg_act_col_bytes(int K);
+
 /// act (optional): also write y, rounded to BF16, as a Q8_1 activation image (the layout of
 /// nc_quant_bf16_to_act_img, one row per image column); N must then be a multiple of 32.
 void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, float* out_f32, __nv_bfloat16* out_bf16,

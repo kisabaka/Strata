@@ -1,11 +1,16 @@
 // mg_engine.cu - see mg_engine.hpp.
 #include "mg_engine.hpp"
+
+#ifdef MG_HAVE_DFLASH2
+#include "strata/kernels/dense_i8_tc.hpp"
+#endif
 #include "mg_kernels.cuh"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::muse_glimmer {
@@ -214,6 +219,15 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
     if (!dev_alloc(lin_scratch_, lin_scratch_elems_, owned_, err, "the dequantize scratch")) return false;
     if (!dev_alloc(act_scratch_, strata::nemochonk::nc_act_img_col_bytes(std::max(F, std::max(E, Q))) * 16, owned_, err,
                    "the activation scratch")) return false;
+#ifdef MG_HAVE_DFLASH2
+    // Built with Strata's kernels: small batches (decode, the drafter's check) run on its int8 tensor-core kernel
+    // (STRATA_MG_TC_LINEAR=0 keeps this engine's own row kernels)
+    {
+        const char* e = std::getenv("STRATA_MG_TC_LINEAR");
+        tc_lin_ = all_q8_ && attn_tc_ && strata::kernels::dense_i8_tc_supported() && !(e != nullptr && e[0] == '0');
+        mg_set_act_q81(tc_lin_);
+    }
+#endif
     if (!dev_alloc(d_logits_, (size_t)kLogitRows * cfg_.n_vocab, owned_, err, "the logits")) return false;
     return true;
 }
@@ -252,6 +266,14 @@ const uint8_t* MgEngine::head_q8() const {
 
 // The same for rows that already are an activation image (at most kMgQ8RowsMax of them).
 void MgEngine::linear_img(const uint8_t* img, const NcLinearWeight& w, float* c, int m) {
+#ifdef MG_HAVE_DFLASH2
+    if (tc_lin_) {
+        // Strata's int8 tensor-core kernel: one pass for 1..16 rows, and a row's result does not depend on how many
+        // rows share the pass, so a token checked in a batch gets the logits it would get alone
+        if (!strata::kernels::dense_i8_tc_mmvq(8, w.raw, img, c, w.K, w.N, m, stream_)) tc_lin_failed_ = true;
+        return;
+    }
+#endif
     if (m > kSmallRows) mg_q8_0_rows_f32(w.raw, img, c, m, w.N, w.K, stream_);
     else strata::nemochonk::nc_linear_f32(cublas_, nullptr, w, c, m, lin_scratch_, stream_, img, act_scratch_, lin_scratch_elems_);
 }
@@ -285,6 +307,7 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
     // Small batches (decode, verify) of Q8_0 files run on int8 products: every stage that feeds a matrix writes
     // the Q8_1 activation image itself, so a layer is 10 launches. Larger batches pass BF16 to the dense path.
     const bool img = tc && n <= kMgQ8RowsMax && all_q8_ && (E % 256) == 0 && (F % 256) == 0 && (Q % 256) == 0;
+    tc_lin_failed_ = false;
     uint8_t* act = img ? act_scratch_ : nullptr;
     __nv_bfloat16* hb = img ? nullptr : h_bf_;
     auto run = [&](const NcLinearWeight& w, const __nv_bfloat16* a_bf, float* c) {
@@ -363,7 +386,7 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         const int rows = std::min(logits_rows, n);
         const int first = n - rows;
         logits_.resize((size_t)rows * cfg_.n_vocab);
-        const size_t cs = strata::nemochonk::nc_act_img_col_bytes(E);
+        const size_t cs = mg_act_col_bytes(E);
         for (int r = 0; r < rows; r += kLogitRows) {
             const int m = std::min(kLogitRows, rows - r);
             if (img) linear_img(act_scratch_ + (size_t)(first + r) * cs, head_, d_logits_, m);
@@ -375,6 +398,10 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         }
     }
     mark(kStHead);
+    if (tc_lin_failed_) {
+        err = "the int8 tensor-core kernel refused a matrix of this model";
+        return false;
+    }
     if (cudaStreamSynchronize(s) != cudaSuccess) {
         err = "a device error occurred during eval";
         return false;

@@ -141,6 +141,8 @@ class MgEngine {
     std::vector<float> logits_;
 
     bool attn_ref_ = false;
+    bool tc_lin_ = false;         ///< small batches use Strata's int8 tensor-core kernel (and its Q8_1 activations)
+    bool tc_lin_failed_ = false;
     bool all_q8_ = true;   ///< every matrix is Q8_0: small batches can run on activation images end to end
     bool profile_ = false;
     double stage_ms_[kStCount] = {};
