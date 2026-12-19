@@ -26,6 +26,13 @@ struct MgLayer {
     int cap = 0;           ///< positions the two caches hold: the context for a global layer, less for a windowed one
 };
 
+/// A tree batch for MgEngine::eval: rows 0 .. n - 1 are the nodes of a tree rooted at row 0 (the next position),
+/// every parent before its children. parent[0] is -1. At most kMaxRows rows.
+struct MgTree {
+    static constexpr int kMaxRows = 16;
+    int32_t parent[kMaxRows] = {};
+};
+
 class MgEngine {
   public:
     MgEngine() = default;
@@ -40,7 +47,15 @@ class MgEngine {
 
     /// Run `n` tokens at positions n_past .. n_past + n - 1 (n <= chunk) and advance n_past.
     /// logits_rows: 0 none, 1 the last row, n every row. The logits are then on the host, see logits().
-    bool eval(const int32_t* toks, int n, int logits_rows, std::string& err);
+    /// tree (optional, n <= MgTree::kMaxRows, logits for every row): the rows are a tree of candidate
+    /// continuations instead of a sequence; row r sits one position after its parent and sees only the context and
+    /// its own path, so its logits are those it would get as the last token of that path. Follow with commit_tree.
+    bool eval(const int32_t* toks, int n, int logits_rows, std::string& err, const MgTree* tree = nullptr);
+
+    /// After a tree eval: keep the path path[0] = 0, path[1], .. path[k] (row indices, each the child of the one
+    /// before) and drop the other rows. The engine then stands k + 1 positions after where the tree started, and
+    /// the kept rows' taps are rows 0 .. k of taps().
+    bool commit_tree(const int32_t* path, int k, std::string& err);
 
     /// True when the engine can continue from position `pos` (<= n_past): the sliding-window layers keep only
     /// their recent positions, so after a long run an old position can be reached again only from 0.
@@ -134,6 +149,14 @@ class MgEngine {
     __nv_bfloat16* lin_scratch_ = nullptr;
     size_t lin_scratch_elems_ = 0;
     uint8_t* act_scratch_ = nullptr;
+    // tree batches
+    int32_t* d_tree_ = nullptr;     ///< device: depth [16], anc [16][16], path [16]
+    __half* tree_k_ = nullptr;      ///< [16][32][kv_dim], a row's own last key tiles
+    __half* tree_v_ = nullptr;
+    void* d_kv_tab_ = nullptr;      ///< MgKvRef per layer
+    int32_t h_tree_[16 + 256 + 16] = {};
+    int64_t tree_pos0_ = -1;        ///< where the last tree eval started, -1: none pending
+    int tree_n_ = 0;
     float* taps_ = nullptr;         ///< [chunk][n_taps][n_embd], see set_taps
     std::vector<int> tap_layers_;
     std::vector<int> tap_of_layer_; ///< per layer: its slot in a taps row, or -1

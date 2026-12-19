@@ -31,12 +31,34 @@ void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, flo
 void mg_post_norm(const float* o, const float* w_post, float eps_post, float* x, const float* w_next, float eps_next,
                   __nv_bfloat16* out_bf16, uint8_t* act, int M, int N, cudaStream_t s);
 
+/// A tree batch of up to 16 rows: the rows are the nodes of a tree rooted at row 0, parents before children.
+/// Row m is at position pos0 + depth[m] and may attend only to the context and to its own path from the root.
+/// Its keys and values go to cache slot pos0 + m, as in a plain batch. All pointers are device memory.
+struct MgTreeDev {
+    const int32_t* depth;  ///< [M]
+    const int32_t* anc;    ///< [M][16]: anc[m * 16 + d] = the row at depth d on m's path, d <= depth[m]
+    __half* pk;            ///< scratch [16][32][HKV * D]
+    __half* pv;            ///< scratch [16][32][HKV * D]
+};
+
+/// One layer's caches, for mg_tree_commit.
+struct MgKvRef {
+    __half* kc;
+    __half* vc;
+    int cap;
+    int pad;
+};
+
+/// After a tree batch at pos0: keep the path path[0] = 0, path[1..k] (row indices by depth) and move those rows'
+/// keys and values to slots pos0 + 1 .. pos0 + k in every layer. tab [n_layers] and path are device memory.
+void mg_tree_commit(const MgKvRef* tab, int n_layers, const int32_t* path, int64_t pos0, int k, int KD, cudaStream_t s);
+
 /// Query heads, key heads and values of one layer in one launch: per-head norm (and RoPE) of the queries into
 /// qh [M][H][D] half, of the keys into the key cache, and the values copied into the value cache.
 /// a: M rows a_stride floats apart, with the queries at 0, the keys at k_off and the values at v_off.
 void mg_qk_norm(const float* a, int a_stride, int k_off, int v_off, const float* wq, const float* wk, float eps,
                 bool rope, float base, int64_t pos0, __half* qh, __half* kc, __half* vc, int cap, int M, int H, int HKV,
-                int D, cudaStream_t s);
+                int D, cudaStream_t s, const int32_t* depth = nullptr);
 
 /// Per-head RMS norm with weight w [D], then RoPE (interleaved pairs, theta_j = pos * base^(-2j/D)) when rope.
 /// x: M rows x_stride floats apart, each [H][D]; row m sits at position pos0 + m. Writes float to out_f32 [M][H][D] and/or half to the cache
@@ -68,7 +90,7 @@ size_t mg_attention_tc_scratch(int M, int HKV, int D);
 void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int cap, float* out, float* part,
                      int M, int H, int HKV, int D, int64_t pos0, int window, float scale, cudaStream_t s,
                      const float* gate = nullptr, int gate_stride = 0, __nv_bfloat16* out_bf16 = nullptr,
-                     uint8_t* act = nullptr);
+                     uint8_t* act = nullptr, const MgTreeDev* tree = nullptr);
 constexpr int kMgAdaptiveRows = 16;
 
 /// out = a * sigmoid(g), as BF16 for the next linear layer. a, out [M][N]; g: M rows g_stride floats apart.

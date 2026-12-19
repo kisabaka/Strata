@@ -5,6 +5,7 @@
 
 #ifdef MG_HAVE_DFLASH2
 #include "strata/core/dflash2.hpp"
+#include "strata/spec/ubtree.hpp"
 
 #include <cuda_runtime.h>
 
@@ -27,6 +28,7 @@ struct MgDrafter::Impl {
     strata::core::Dflash2Drafter d;
     MgEngine* eng = nullptr;
     int max_drafts = 0;
+    bool tree = false;
     int pend_n = 0;         ///< rows at the start of eng->taps() the drafter has not taken yet
     int64_t pend_pos0 = 0;  ///< position of the first of them
     MgDraftStats st;
@@ -38,7 +40,7 @@ bool MgDrafter::available() { return true; }
 const MgDraftStats& MgDrafter::stats() const { return p_->st; }
 uint64_t MgDrafter::vram_bytes() const { return p_->d.vram_bytes(); }
 
-bool MgDrafter::load(MgEngine& eng, const std::string& pack, int max_drafts, std::string& err) {
+bool MgDrafter::load(MgEngine& eng, const std::string& pack, int max_drafts, bool tree, std::string& err) {
     Impl& s = *p_;
     s.eng = &eng;
     const MgConfig& c = eng.config();
@@ -61,6 +63,11 @@ bool MgDrafter::load(MgEngine& eng, const std::string& pack, int max_drafts, std
     MgEngine* e = &eng;
     auto embed = [e](const int32_t* toks_dev, int n, float* out, cudaStream_t cs) { e->embed_raw(toks_dev, n, out, cs); };
     if (!s.d.bind_raw(embed, eng.head_q8(), kTypeQ8_0, c.n_vocab, {}, err)) return false;
+    s.tree = tree;
+    if (tree) {
+        s.max_drafts = (int)strata::core::Dflash2Drafter::kDrafts;  // the tree is chosen from every position's candidates
+        s.d.set_tree16_mode(true);
+    }
     s.d.set_max_drafts(s.max_drafts);
     return s.d.prepare(eng.taps(), err);
 }
@@ -106,6 +113,40 @@ bool MgDrafter::round(int32_t anchor, std::vector<int32_t>& out, std::string& er
     const double t0 = now_ms();
     if (!s.d.draft(eng.taps(), s.pend_n, s.pend_pos0, anchor, toks + 1, probs, err)) return false;
     const double t1 = now_ms();
+    if (s.tree) {
+        strata::spec::TreePlan16 plan;
+        s.d.last_tree16(plan);
+        const int T = std::min<int>(plan.T, MgTree::kMaxRows);
+        MgTree tr;
+        int32_t tt[MgTree::kMaxRows];
+        bool sane = T >= 1 && plan.parent[0] == -1;
+        for (int u = 1; sane && u < T; ++u) sane = plan.parent[u] >= 0 && plan.parent[u] < u;
+        if (!sane) {
+            err = "drafter: the tree plan is malformed";
+            return false;
+        }
+        for (int u = 0; u < T; ++u) {
+            tr.parent[u] = plan.parent[u];
+            tt[u] = plan.tok[u];
+        }
+        tt[0] = anchor;
+        if (!eng.eval(tt, T, T, err, &tr)) return false;
+        const float* tl = eng.logits().data();
+        int32_t ver[MgTree::kMaxRows], path[MgTree::kMaxRows], emitted[MgTree::kMaxRows];
+        for (int u = 0; u < T; ++u) ver[u] = (int32_t)mg_argmax(tl + (size_t)u * V, V);
+        // row u's logits give the token after node u; the walk follows the children that match
+        const int a = strata::spec::walk_tree16_greedy(plan, T, ver, path, emitted);
+        for (int i = 0; i <= a; ++i) out.push_back(emitted[i]);
+        if (!eng.commit_tree(path, a, err)) return false;
+        s.pend_n = a + 1;
+        s.pend_pos0 = P;
+        s.st.rounds += 1;
+        s.st.drafted += T - 1;
+        s.st.accepted += a;
+        s.st.ms_draft += t1 - t0;
+        s.st.ms_verify += now_ms() - t1;
+        return true;
+    }
     toks[0] = anchor;
     const int m = s.max_drafts;
     if (!eng.eval(toks, m + 1, m + 1, err)) return false;
@@ -139,7 +180,7 @@ MgDrafter::~MgDrafter() = default;
 bool MgDrafter::available() { return false; }
 const MgDraftStats& MgDrafter::stats() const { return p_->st; }
 uint64_t MgDrafter::vram_bytes() const { return 0; }
-bool MgDrafter::load(MgEngine&, const std::string&, int, std::string& err) {
+bool MgDrafter::load(MgEngine&, const std::string&, int, bool, std::string& err) {
     err = "this build has no drafter: build strata-muse-glimmer as part of the Strata engine (-DSTRATA_BUILD_MUSE_GLIMMER=ON)";
     return false;
 }

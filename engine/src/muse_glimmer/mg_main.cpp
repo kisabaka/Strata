@@ -46,7 +46,8 @@ int usage() {
         "  --pp N  --tg N  --repeats N\n"
         "  --reference-attention   use the plain attention kernels, not the tensor-core ones (for tests)\n"
         "  --gen N [--gen-out FILE]  with --tokens / --tokens-file: continue the prompt greedily for N tokens\n"
-        "  --draft-pack FILE [--draft-max N]  with --gen: speculative decoding with a DFlash2 drafter pack\n"
+        "  --draft-pack FILE [--draft-max N] [--draft-tree]  with --gen: speculative decoding with a DFlash2\n"
+        "                          drafter pack; --draft-tree checks a tree of candidates per round\n"
         "  --profile               with --bench: one more run that times every stage (itself slower)\n"
         "  --ctx N                 context length (default 4096)\n"
         "  --chunk N               most tokens per batch (default 2048)\n"
@@ -78,6 +79,7 @@ int argmax(const std::vector<float>& v) {
 int main(int argc, char** argv) {
     std::string model, tokens_arg, tokens_file, dump_logits, draft_pack, gen_out;
     int gen = 0, draft_max = 7;
+    bool draft_tree = false;
     bool info = false, bench = false, all_logits = false, serve = false, profile = false, ref_attn = false;
     std::string stop_ids_arg;
     int ctx = 4096, chunk = 2048, device = 0, pp = 512, tg = 64, repeats = 3, split = -1, swa_keep = 8192;
@@ -102,6 +104,7 @@ int main(int argc, char** argv) {
         else if (a == "--gen-out") ok = next(gen_out);
         else if (a == "--draft-pack") ok = next(draft_pack);
         else if (a == "--draft-max") ok = nexti(draft_max);
+        else if (a == "--draft-tree") draft_tree = true;
         else if (a == "--ctx") ok = nexti(ctx);
         else if (a == "--chunk") ok = nexti(chunk);
         else if (a == "--swa-keep") ok = nexti(swa_keep);
@@ -218,7 +221,7 @@ int main(int argc, char** argv) {
         // greedy continuation of the prompt, with or without the drafter: the two must give the same tokens
         strata::muse_glimmer::MgDrafter drafter;
         const bool draft = !draft_pack.empty();
-        if (draft && !drafter.load(eng, draft_pack, draft_max, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
+        if (draft && !drafter.load(eng, draft_pack, draft_max, draft_tree, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
         if (draft) drafter.reset();
         const double t0 = now_s();
         const size_t ck = (size_t)eng.chunk();
@@ -236,6 +239,7 @@ int main(int argc, char** argv) {
         const double t1 = now_s();
         std::vector<int32_t> out;
         out.push_back(argmax(eng.logits()));
+        if (profile) eng.set_profile(true);
         while ((int)out.size() < gen) {
             if (draft) {
                 const int32_t anchor = out.back();
@@ -256,6 +260,14 @@ int main(int argc, char** argv) {
                         (long long)st.rounds, (double)made / std::max<long long>(1, st.rounds), (long long)st.accepted, (long long)st.drafted,
                         st.ms_draft / std::max<long long>(1, st.rounds), st.ms_verify / std::max<long long>(1, st.rounds),
                         drafter.vram_bytes() / 1048576.0);
+        }
+        if (profile) {
+            const double passes = draft ? (double)drafter.stats().rounds : (double)made;
+            double total = 0.0;
+            for (int st = 0; st < MgEngine::kStCount; ++st) total += eng.stage_ms()[st];
+            std::printf("target pass: %.2f ms with per-stage waits\n", total / passes);
+            for (int st = 0; st < MgEngine::kStCount; ++st)
+                std::printf("  %-34s %6.1f%%  %8.3f ms\n", MgEngine::stage_name(st), 100.0 * eng.stage_ms()[st] / total, eng.stage_ms()[st] / passes);
         }
         if (!gen_out.empty()) {
             std::ofstream f(gen_out, std::ios::binary);

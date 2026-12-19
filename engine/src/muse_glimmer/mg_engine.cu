@@ -219,6 +219,18 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
     if (!dev_alloc(lin_scratch_, lin_scratch_elems_, owned_, err, "the dequantize scratch")) return false;
     if (!dev_alloc(act_scratch_, strata::nemochonk::nc_act_img_col_bytes(std::max(F, std::max(E, Q))) * 16, owned_, err,
                    "the activation scratch")) return false;
+    // tree batches: the tables, a row's own key tiles, and the layers' caches as one table
+    if (!dev_alloc(d_tree_, (size_t)(16 + 256 + 16), owned_, err, "tree tables")) return false;
+    if (!dev_alloc(tree_k_, (size_t)16 * 32 * KD, owned_, err, "tree key tiles")) return false;
+    if (!dev_alloc(tree_v_, (size_t)16 * 32 * KD, owned_, err, "tree key tiles")) return false;
+    {
+        std::vector<MgKvRef> tab((size_t)cfg_.n_layer);
+        for (int il = 0; il < cfg_.n_layer; ++il) tab[(size_t)il] = MgKvRef{layers_[(size_t)il].kc, layers_[(size_t)il].vc, layers_[(size_t)il].cap, 0};
+        MgKvRef* d = nullptr;
+        if (!dev_alloc(d, tab.size(), owned_, err, "tree tables")) return false;
+        cudaMemcpy(d, tab.data(), tab.size() * sizeof(MgKvRef), cudaMemcpyHostToDevice);
+        d_kv_tab_ = d;
+    }
 #ifdef MG_HAVE_DFLASH2
     // Built with Strata's kernels: small batches (decode, the drafter's check) run on its int8 tensor-core kernel
     // (STRATA_MG_TC_LINEAR=0 keeps this engine's own row kernels)
@@ -278,7 +290,39 @@ void MgEngine::linear_img(const uint8_t* img, const NcLinearWeight& w, float* c,
     else strata::nemochonk::nc_linear_f32(cublas_, nullptr, w, c, m, lin_scratch_, stream_, img, act_scratch_, lin_scratch_elems_);
 }
 
-bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& err) {
+bool MgEngine::commit_tree(const int32_t* path, int k, std::string& err) {
+    if (tree_pos0_ < 0 || k < 0 || k >= tree_n_ || path[0] != 0) {
+        err = "commit_tree: no tree batch to commit, or a bad path";
+        return false;
+    }
+    for (int i = 1; i <= k; ++i) {
+        if (path[i] <= path[i - 1] || path[i] >= tree_n_ || h_tree_[16 + path[i] * 16 + i - 1] != path[i - 1]) {
+            err = "commit_tree: the path does not follow the tree";
+            return false;
+        }
+    }
+    cudaStream_t s = stream_;
+    int32_t* h_path = h_tree_ + 16 + 256;
+    for (int i = 0; i <= k; ++i) h_path[i] = path[i];
+    cudaMemcpyAsync(d_tree_ + 16 + 256, h_path, 16 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    mg_tree_commit(static_cast<const MgKvRef*>(d_kv_tab_), cfg_.n_layer, d_tree_ + 16 + 256, tree_pos0_, k, cfg_.kv_dim(), s);
+    if (taps_ != nullptr) {
+        const size_t row = tap_layers_.size() * (size_t)cfg_.n_embd * sizeof(float);
+        char* t = reinterpret_cast<char*>(taps_);
+        for (int i = 1; i <= k; ++i) {  // in depth order: a row is read before a later move can overwrite it
+            if (path[i] != i) cudaMemcpyAsync(t + (size_t)i * row, t + (size_t)path[i] * row, row, cudaMemcpyDeviceToDevice, s);
+        }
+    }
+    if (cudaStreamSynchronize(s) != cudaSuccess) {
+        err = "a device error occurred in commit_tree";
+        return false;
+    }
+    n_past_ = tree_pos0_ + k + 1;
+    tree_pos0_ = -1;
+    return true;
+}
+
+bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& err, const MgTree* tree) {
     if (n <= 0 || n > chunk_) {
         err = "eval takes 1.." + std::to_string(chunk_) + " tokens";
         return false;
@@ -308,6 +352,36 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
     // the Q8_1 activation image itself, so a layer is 10 launches. Larger batches pass BF16 to the dense path.
     const bool img = tc && n <= kMgQ8RowsMax && all_q8_ && (E % 256) == 0 && (F % 256) == 0 && (Q % 256) == 0;
     tc_lin_failed_ = false;
+
+    tree_pos0_ = -1;
+    MgTreeDev tdev{};
+    const MgTreeDev* tdp = nullptr;
+    if (tree != nullptr) {
+        if (!tc || n > MgTree::kMaxRows || logits_rows != n || tree->parent[0] != -1) {
+            err = "a tree batch needs the tensor-core attention, at most 16 rows, logits for every row and row 0 as the root";
+            return false;
+        }
+        int32_t* depth = h_tree_;
+        int32_t* anc = h_tree_ + 16;
+        depth[0] = 0;
+        anc[0] = 0;
+        for (int r = 1; r < n; ++r) {
+            const int p = tree->parent[r];
+            if (p < 0 || p >= r) {
+                err = "a tree batch lists every parent before its children";
+                return false;
+            }
+            depth[r] = depth[p] + 1;
+            for (int d = 0; d < depth[r]; ++d) anc[r * 16 + d] = anc[p * 16 + d];
+            anc[r * 16 + depth[r]] = r;
+        }
+        cudaMemcpyAsync(d_tree_, h_tree_, (16 + 256) * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+        tdev.depth = d_tree_;
+        tdev.anc = d_tree_ + 16;
+        tdev.pk = tree_k_;
+        tdev.pv = tree_v_;
+        tdp = &tdev;
+    }
     uint8_t* act = img ? act_scratch_ : nullptr;
     __nv_bfloat16* hb = img ? nullptr : h_bf_;
     auto run = [&](const NcLinearWeight& w, const __nv_bfloat16* a_bf, float* c) {
@@ -333,10 +407,10 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         mark(kStLinAttn);
         if (tc) {
             mg_qk_norm(a_in_, NIN, 2 * Q, 2 * Q + KD, l.q_norm, l.k_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_,
-                       qh_, l.kc, l.vc, l.cap, n, H, HKV, D, s);
+                       qh_, l.kc, l.vc, l.cap, n, H, HKV, D, s, tdp != nullptr ? tdp->depth : nullptr);
             mark(kStHeadNorm);
             mg_attention_tc(qh_, l.kc, l.vc, l.cap, nullptr, att_part_, n, H, HKV, D, n_past_, window, att_scale, s,
-                            a_gate, NIN, img ? nullptr : att_bf_, act);
+                            a_gate, NIN, img ? nullptr : att_bf_, act, tdp);
             mark(kStAttention);
         } else {
             mg_head_norm_rope(a_in_, NIN, l.q_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_, q_, nullptr, 0, n, H, D, s);
@@ -405,6 +479,10 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
     if (cudaStreamSynchronize(s) != cudaSuccess) {
         err = "a device error occurred during eval";
         return false;
+    }
+    if (tree != nullptr) {
+        tree_pos0_ = n_past_;
+        tree_n_ = n;
     }
     n_past_ += n;
     ring_lo_ = std::max(ring_lo_, n_past_ - swa_cap_);

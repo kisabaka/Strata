@@ -19,7 +19,7 @@ namespace strata::muse_glimmer {
 
 struct MgDraftStats {
     int64_t rounds = 0;
-    int64_t drafted = 0;    ///< draft tokens sent to the target
+    int64_t drafted = 0;    ///< draft tokens (tree: candidate rows) sent to the target
     int64_t accepted = 0;   ///< of those, kept
     double ms_draft = 0.0;  ///< in the drafter
     double ms_verify = 0.0; ///< in the target
@@ -35,7 +35,11 @@ class MgDrafter {
 
     /// Load a DF2P pack and tie it to `eng` (which must outlive this object and have room for max_drafts + 1 rows
     /// in a chunk). max_drafts: draft tokens per round, 1 .. 7.
-    bool load(MgEngine& eng, const std::string& pack, int max_drafts, std::string& err);
+    /// tree: instead of one chain of drafts, check a tree of candidates per round (the drafter's selector ranks 16
+    /// candidates per position; the tree holds the likeliest continuations, as many rows as the build's window,
+    /// STRATA_WINDOW_MAX_T, up to 16). The target checks all of them in one batch and the branch it agrees with
+    /// is kept, so a round no longer ends at the first draft the chain got wrong.
+    bool load(MgEngine& eng, const std::string& pack, int max_drafts, bool tree, std::string& err);
 
     /// A new sequence starts at position 0.
     void reset();

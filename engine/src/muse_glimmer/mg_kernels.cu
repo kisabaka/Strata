@@ -201,11 +201,13 @@ __global__ void k_head_norm_rope(const float* x, int x_stride, const float* w, f
 // a: M rows a_stride apart, holding q at 0, k at k_off, v at v_off.
 __global__ void k_qk_norm(const float* a, int a_stride, int k_off, int v_off, const float* wq, const float* wk,
                           float eps, int rope, float base, long long pos0, __half* qh, __half* kc, __half* vc,
-                          int H, int HKV, int D, int cap) {
+                          int H, int HKV, int D, int cap, const int32_t* depth) {
     __shared__ float sh[32];
     __shared__ float val[256];
     const int per = H + HKV;
     const int m = blockIdx.x / per, bi = blockIdx.x % per;
+    // a tree batch: row m sits at position pos0 + depth[m], and keeps cache slot pos0 + m
+    const long long rpos = pos0 + (depth != nullptr ? depth[m] : m);
     const bool is_q = bi < H;
     const int head = is_q ? bi : bi - H;
     const int i = threadIdx.x;
@@ -216,7 +218,7 @@ __global__ void k_qk_norm(const float* a, int a_stride, int k_off, int v_off, co
     __syncthreads();
     float y = val[i];
     if (rope) {
-        const float theta = (float)(pos0 + m) * powf(base, -2.0f * (float)(i >> 1) / (float)D);
+        const float theta = (float)rpos * powf(base, -2.0f * (float)(i >> 1) / (float)D);
         float sn, cs;
         sincosf(theta, &sn, &cs);
         const float x0 = val[i & ~1], x1 = val[i | 1];
@@ -315,7 +317,9 @@ template <int ND>
 __global__ void __launch_bounds__(128) k_attn_tc(const __half* __restrict__ q, const __half* __restrict__ kc,
                                                  const __half* __restrict__ vc, float* __restrict__ part,
                                                  int M, int H, int HKV, long long pos0, int window, int cap,
-                                                 int splits, int adaptive, float scale) {
+                                                 int splits, int adaptive, float scale,
+                                                 const int32_t* __restrict__ depth, const __half* __restrict__ pk,
+                                                 const __half* __restrict__ pv, long long tile_base) {
     using namespace nvcuda;
     constexpr int D = ND * 16;
     constexpr int PS = 16 * D + 32;
@@ -333,7 +337,10 @@ __global__ void __launch_bounds__(128) k_attn_tc(const __half* __restrict__ q, c
     const int sp = (int)(item % splits);
     const int mg = (int)(item / splits);
     const int g = mg % HKV, m = mg / HKV;
-    const long long p = pos0 + m;
+    // A tree batch (depth given): row m is at position pos0 + depth[m] and reads the tiles from tile_base on out of
+    // its own copy (pk, pv: [M][32 keys][HKV][D], k_tree_gather), where its ancestors sit in position order. So the
+    // row does exactly the arithmetic it would do alone at that position.
+    const long long p = pos0 + (depth != nullptr ? depth[m] : m);
     const long long j0 = window > 0 ? (p - window + 1 > 0 ? p - window + 1 : 0) : 0;
     const long long t0 = j0 >> 4, nt = (p >> 4) - t0 + 1;
     const int row_splits = adaptive ? mg_row_splits(nt) : 1;
@@ -362,12 +369,16 @@ __global__ void __launch_bounds__(128) k_attn_tc(const __half* __restrict__ q, c
     for (long long t = ta; t < tb; ++t) {
         const long long tile_pos = t << 4;
         const size_t off = ((size_t)(tile_pos % cap) * HKV + g) * D;
+        const bool own = depth != nullptr && tile_pos >= tile_base;
+        const size_t ooff = ((size_t)(m * 32 + (int)(tile_pos - tile_base)) * HKV + g) * D;
+        const __half* kt = own ? pk + ooff : kc + off;
+        const __half* vt = own ? pv + ooff : vc + off;
         wmma::fragment<wmma::accumulator, 16, 16, 16, float> sc;
         wmma::fill_fragment(sc, 0.0f);
         #pragma unroll
         for (int d = 0; d < ND; ++d) {
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kb;
-            wmma::load_matrix_sync(kb, kc + off + d * 16, ldm);
+            wmma::load_matrix_sync(kb, kt + d * 16, ldm);
             wmma::mma_sync(sc, qa[d], kb, sc);
         }
         wmma::store_matrix_sync(s_s[warp], sc, 16, wmma::mem_row_major);
@@ -413,7 +424,7 @@ __global__ void __launch_bounds__(128) k_attn_tc(const __half* __restrict__ q, c
         #pragma unroll
         for (int d = 0; d < ND; ++d) {
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vb;
-            wmma::load_matrix_sync(vb, vc + off + d * 16, ldm);
+            wmma::load_matrix_sync(vb, vt + d * 16, ldm);
             wmma::mma_sync(o[d], pa, vb, o[d]);
         }
     }
@@ -424,6 +435,41 @@ __global__ void __launch_bounds__(128) k_attn_tc(const __half* __restrict__ q, c
     if (lane < 16) {
         out[16 * D + h] = m_run;
         out[16 * D + 16 + h] = l_run;
+    }
+}
+
+// Tree batches: row m's own two key tiles, positions tile_base .. tile_base + 31 as that row sees them: the cached
+// context below pos0, then m's ancestors in depth order (the root at pos0, m itself last), zeros after.
+// One block per (row, key); KD = HKV * D values per key. anc[m * 16 + d]: the row at depth d on m's path.
+__global__ void k_tree_gather(const __half* __restrict__ kc, const __half* __restrict__ vc, __half* __restrict__ pk,
+                              __half* __restrict__ pv, const int32_t* __restrict__ depth,
+                              const int32_t* __restrict__ anc, long long pos0, long long tile_base, int cap, int KD) {
+    const int m = blockIdx.x >> 5, j = blockIdx.x & 31;
+    const long long q = tile_base + j;
+    long long src = -1;
+    if (q < pos0) src = q % cap;
+    else if (q - pos0 <= depth[m]) src = (pos0 + anc[m * 16 + (int)(q - pos0)]) % cap;
+    const size_t dst = ((size_t)m * 32 + j) * KD;
+    for (int i = threadIdx.x; i < KD; i += blockDim.x) {
+        pk[dst + i] = src >= 0 ? kc[(size_t)src * KD + i] : __float2half(0.0f);
+        pv[dst + i] = src >= 0 ? vc[(size_t)src * KD + i] : __float2half(0.0f);
+    }
+}
+
+// After a tree batch: the rows kept, path[1..k] (row indices, the one at depth i in path[i]), move from their
+// slots pos0 + path[i] to pos0 + i in every layer's caches. One block per layer; a thread carries its own values
+// through the moves in depth order, so a slot is read before a later move overwrites it.
+__global__ void k_tree_commit(const MgKvRef* __restrict__ tab, const int32_t* __restrict__ path, long long pos0, int k,
+                              int KD) {
+    const MgKvRef r = tab[blockIdx.x];
+    for (int i = 1; i <= k; ++i) {
+        const int src = path[i];
+        if (src == i) continue;
+        const size_t so = (size_t)((pos0 + src) % r.cap) * KD, d0 = (size_t)((pos0 + i) % r.cap) * KD;
+        for (int t = threadIdx.x; t < KD; t += blockDim.x) {
+            r.kc[d0 + t] = r.kc[so + t];
+            r.vc[d0 + t] = r.vc[so + t];
+        }
     }
 }
 
@@ -599,9 +645,9 @@ void mg_post_norm(const float* o, const float* w_post, float eps_post, float* x,
 
 void mg_qk_norm(const float* a, int a_stride, int k_off, int v_off, const float* wq, const float* wk, float eps,
                 bool rope, float base, int64_t pos0, __half* qh, __half* kc, __half* vc, int cap, int M, int H, int HKV,
-                int D, cudaStream_t s) {
+                int D, cudaStream_t s, const int32_t* depth) {
     k_qk_norm<<<M * (H + HKV), D, 0, s>>>(a, a_stride, k_off, v_off, wq, wk, eps, rope ? 1 : 0, base, (long long)pos0,
-                                          qh, kc, vc, H, HKV, D, cap);
+                                          qh, kc, vc, H, HKV, D, cap, depth);
 }
 
 void mg_head_norm_rope(const float* x, int x_stride, const float* w, float eps, bool rope, float base, int64_t pos0,
@@ -631,8 +677,19 @@ size_t mg_attention_tc_scratch(int M, int HKV, int D) {
 
 void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int cap, float* out, float* part,
                      int M, int H, int HKV, int D, int64_t pos0, int window, float scale, cudaStream_t s,
-                     const float* gate, int gate_stride, __nv_bfloat16* out_bf16, uint8_t* act) {
+                     const float* gate, int gate_stride, __nv_bfloat16* out_bf16, uint8_t* act, const MgTreeDev* tree) {
     const int adaptive = M <= kMgAdaptiveRows ? 1 : 0;
+    const int32_t* depth = nullptr;
+    const __half *pk = nullptr, *pv = nullptr;
+    const long long tile_base = ((long long)pos0 >> 4) << 4;
+    if (tree != nullptr) {
+        const int KD = HKV * D;
+        depth = tree->depth;
+        pk = tree->pk;
+        pv = tree->pv;
+        k_tree_gather<<<M * 32, KD < 256 ? KD : 256, 0, s>>>(kc, vc, tree->pk, tree->pv, tree->depth, tree->anc,
+                                                              (long long)pos0, tile_base, cap, KD);
+    }
     int splits = 1;
     if (adaptive) {
         // the last row has the most tiles; every row cuts its own tiles by its own count and leaves the rest empty
@@ -642,8 +699,8 @@ void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int ca
     }
     const long long items = (long long)M * HKV * splits;
     const unsigned blocks = (unsigned)((items + 3) / 4);
-    if (D == 128) k_attn_tc<8><<<blocks, 128, 0, s>>>(q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale);
-    else k_attn_tc<2><<<blocks, 128, 0, s>>>(q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale);
+    if (D == 128) k_attn_tc<8><<<blocks, 128, 0, s>>>(q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale, depth, pk, pv, tile_base);
+    else k_attn_tc<2><<<blocks, 128, 0, s>>>(q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale, depth, pk, pv, tile_base);
     k_attn_tc_merge<<<M * H, D, 0, s>>>(part, out, H, HKV, D, splits, gate, gate_stride, out_bf16, act,
                                         act_cs(H * D), act_dsz(H * D));
 }
@@ -671,6 +728,11 @@ void mg_q8_0_rows_f32(const uint8_t* W, const uint8_t* act_img, float* C, int M,
 
 void mg_logit_finish(float* x, float scale, float softcap, int64_t n, cudaStream_t s) {
     k_logit_finish<<<grid_for(n, 256), 256, 0, s>>>(x, scale, softcap, (long long)n);
+}
+
+void mg_tree_commit(const MgKvRef* tab, int n_layers, const int32_t* path, int64_t pos0, int k, int KD, cudaStream_t s) {
+    if (k < 1) return;
+    k_tree_commit<<<n_layers, KD < 256 ? KD : 256, 0, s>>>(tab, path, (long long)pos0, k, KD);
 }
 
 }  // namespace strata::muse_glimmer
