@@ -2,7 +2,13 @@
 //
 //   sampler: top_p by selection keeps exactly the nucleus a full sort gives; greedy, top_k and min_p pick only
 //            the tokens they may.
+//   kernels: each device kernel against a plain host version on random data (needs a CUDA device; skipped
+//            with a note when there is none).
+#include "mg_kernels.cuh"
 #include "mg_sampling.hpp"
+#include "nc_kernels.cuh"
+
+#include <cstring>
 #include <cstdio>
 #include <set>
 using namespace strata::muse_glimmer;
@@ -33,9 +39,279 @@ static int test_sampler() {
     return bad;
 }
 
+namespace {
+
+struct Dev {
+    std::vector<void*> ptrs;
+    ~Dev() { for (void* p : ptrs) cudaFree(p); }
+    template <typename T> T* up(const std::vector<T>& h) {
+        void* p = nullptr;
+        cudaMalloc(&p, h.size() * sizeof(T));
+        cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+        ptrs.push_back(p);
+        return static_cast<T*>(p);
+    }
+    template <typename T> T* make(size_t n) {
+        void* p = nullptr;
+        cudaMalloc(&p, n * sizeof(T));
+        cudaMemset(p, 0, n * sizeof(T));
+        ptrs.push_back(p);
+        return static_cast<T*>(p);
+    }
+    template <typename T> std::vector<T> down(const T* p, size_t n) {
+        std::vector<T> h(n);
+        cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost);
+        return h;
+    }
+};
+
+std::vector<float> rnd(size_t n, std::mt19937_64& g, float scale = 1.0f) {
+    std::vector<float> v(n);
+    std::normal_distribution<float> d(0.0f, scale);
+    for (auto& x : v) x = d(g);
+    return v;
+}
+
+// largest |a - b| relative to the largest |b|
+double rel_err(const std::vector<float>& a, const std::vector<float>& b) {
+    double md = 0.0, mx = 1e-30;
+    for (size_t i = 0; i < a.size(); ++i) {
+        md = std::max(md, (double)std::fabs(a[i] - b[i]));
+        mx = std::max(mx, (double)std::fabs(b[i]));
+    }
+    return md / mx;
+}
+
+int report(const char* name, double err, double tol) {
+    std::printf("  %-34s rel err %.2e (limit %.0e)  %s\n", name, err, tol, err <= tol ? "ok" : "FAILED");
+    return err <= tol ? 0 : 1;
+}
+
+float bf16_round(float v) { return __bfloat162float(__float2bfloat16(v)); }
+float half_round(float v) { return __half2float(__float2half(v)); }
+
+}  // namespace
+
+static int test_kernels() {
+    using namespace strata::muse_glimmer;
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
+        std::printf("kernels: no CUDA device, skipped\n");
+        return 0;
+    }
+    std::printf("kernels:\n");
+    int bad = 0;
+    std::mt19937_64 g(5);
+    Dev d;
+
+    {   // RMS norm, with weight and residual add, float and BF16 outputs
+        const int M = 5, N = 1000;
+        const float eps = 1e-5f;
+        auto x = rnd((size_t)M * N, g, 3.0f), w = rnd(N, g), add = rnd((size_t)M * N, g);
+        std::vector<float> ref((size_t)M * N), refb((size_t)M * N);
+        for (int m = 0; m < M; ++m) {
+            double ss = 0.0;
+            for (int i = 0; i < N; ++i) ss += (double)x[(size_t)m * N + i] * x[(size_t)m * N + i];
+            const double rs = 1.0 / std::sqrt(ss / N + eps);
+            for (int i = 0; i < N; ++i) {
+                const float y = (float)(x[(size_t)m * N + i] * rs * w[i]);
+                ref[(size_t)m * N + i] = add[(size_t)m * N + i] + y;
+                refb[(size_t)m * N + i] = y;
+            }
+        }
+        float* dx = d.up(x); float* dw = d.up(w); float* da = d.up(add);
+        float* of = d.make<float>((size_t)M * N);
+        __nv_bfloat16* ob = d.make<__nv_bfloat16>((size_t)M * N);
+        mg_rmsnorm(dx, dw, eps, da, of, ob, M, N, 0);
+        bad += report("rmsnorm + add (float)", rel_err(d.down(of, (size_t)M * N), ref), 1e-5);
+        auto hb = d.down(ob, (size_t)M * N);
+        std::vector<float> gotb(hb.size());
+        for (size_t i = 0; i < hb.size(); ++i) gotb[i] = __bfloat162float(hb[i]);
+        bad += report("rmsnorm (BF16)", rel_err(gotb, refb), 5e-3);
+    }
+
+    {   // per-head norm + RoPE, into a ring cache
+        // a ring always holds at least one batch (window + chunk): 7 rows into 9 slots, starting at slot 7
+        const int M = 7, H = 3, D = 64, cap = 9;
+        const int64_t pos0 = 1240;
+        const float eps = 1e-5f, base = 500000.0f;
+        auto x = rnd((size_t)M * H * D, g, 2.0f), w = rnd(D, g);
+        for (int rope = 0; rope < 2; ++rope) {
+            std::vector<float> ref((size_t)M * H * D);
+            for (int m = 0; m < M; ++m) for (int h = 0; h < H; ++h) {
+                const float* v = &x[((size_t)m * H + h) * D];
+                double ss = 0.0;
+                for (int i = 0; i < D; ++i) ss += (double)v[i] * v[i];
+                const double rs = 1.0 / std::sqrt(ss / D + eps);
+                std::vector<double> n(D);
+                for (int i = 0; i < D; ++i) n[i] = v[i] * rs * w[i];
+                for (int j = 0; j < D / 2; ++j) {
+                    double x0 = n[2 * j], x1 = n[2 * j + 1];
+                    if (rope) {
+                        const double th = (double)(pos0 + m) * std::pow((double)base, -2.0 * j / D);
+                        const double c = std::cos(th), sn = std::sin(th);
+                        const double r0 = x0 * c - x1 * sn, r1 = x0 * sn + x1 * c;
+                        x0 = r0; x1 = r1;
+                    }
+                    ref[((size_t)m * H + h) * D + 2 * j] = (float)x0;
+                    ref[((size_t)m * H + h) * D + 2 * j + 1] = (float)x1;
+                }
+            }
+            float* dx = d.up(x); float* dw = d.up(w);
+            float* of = d.make<float>((size_t)M * H * D);
+            __half* oh = d.make<__half>((size_t)cap * H * D);
+            mg_head_norm_rope(dx, dw, eps, rope != 0, base, pos0, of, oh, cap, M, H, D, 0);
+            // positions run to 1e3 radians: float sin/cos of a float angle limits the agreement
+            bad += report(rope ? "head norm + RoPE (float)" : "head norm (float)", rel_err(d.down(of, (size_t)M * H * D), ref), rope ? 2e-3 : 1e-5);
+            // row m sits in slot (pos0 + m) % cap
+            auto hh = d.down(oh, (size_t)cap * H * D);
+            std::vector<float> got, want;
+            for (int m = 0; m < M; ++m) for (int i = 0; i < H * D; ++i) {
+                got.push_back(__half2float(hh[(size_t)((pos0 + m) % cap) * H * D + i]));
+                want.push_back(ref[(size_t)m * H * D + i]);
+            }
+            bad += report(rope ? "head norm + RoPE (ring cache)" : "head norm (ring cache)", rel_err(got, want), rope ? 2e-3 : 1e-3);
+        }
+    }
+
+    {   // attention: grouped heads, a window, a ring that has wrapped; and a global layer
+        const int H = 4, HKV = 2, D = 32, M = 6;
+        for (int window : {0, 9}) {
+            const int cap = window > 0 ? 17 : 64;
+            const int64_t pos0 = window > 0 ? 40 : 20;  // rows at pos0 .. pos0 + M - 1
+            const int64_t last = pos0 + M - 1;
+            const float scale = 1.0f / std::sqrt((float)D);
+            // keys / values for every position 0..last, kept by position on the host and in ring slots on the device
+            auto kall = rnd((size_t)(last + 1) * HKV * D, g), vall = rnd((size_t)(last + 1) * HKV * D, g), q = rnd((size_t)M * H * D, g);
+            for (auto& v : kall) v = half_round(v);
+            for (auto& v : vall) v = half_round(v);
+            std::vector<__half> kr((size_t)cap * HKV * D), vr((size_t)cap * HKV * D);
+            for (int64_t p = 0; p <= last; ++p) for (int i = 0; i < HKV * D; ++i) {
+                kr[(size_t)(p % cap) * HKV * D + i] = __float2half(kall[(size_t)p * HKV * D + i]);
+                vr[(size_t)(p % cap) * HKV * D + i] = __float2half(vall[(size_t)p * HKV * D + i]);
+            }
+            std::vector<float> ref((size_t)M * H * D);
+            for (int m = 0; m < M; ++m) for (int h = 0; h < H; ++h) {
+                const int kvh = h / (H / HKV);
+                const int64_t p = pos0 + m, j0 = window > 0 ? std::max<int64_t>(0, p - window + 1) : 0;
+                std::vector<double> sc;
+                for (int64_t j = j0; j <= p; ++j) {
+                    double a = 0.0;
+                    for (int i = 0; i < D; ++i) a += (double)q[((size_t)m * H + h) * D + i] * kall[((size_t)j * HKV + kvh) * D + i];
+                    sc.push_back(a * scale);
+                }
+                double mx = *std::max_element(sc.begin(), sc.end()), sum = 0.0;
+                for (auto& a : sc) { a = std::exp(a - mx); sum += a; }
+                for (int i = 0; i < D; ++i) {
+                    double o = 0.0;
+                    for (size_t t = 0; t < sc.size(); ++t) o += sc[t] / sum * vall[((size_t)(j0 + (int64_t)t) * HKV + kvh) * D + i];
+                    ref[((size_t)m * H + h) * D + i] = (float)o;
+                }
+            }
+            float* dq = d.up(q); __half* dk = d.up(kr); __half* dv = d.up(vr);
+            float* out = d.make<float>((size_t)M * H * D);
+            float* scores = d.make<float>((size_t)M * H * (size_t)(last + 1));
+            mg_attention(dq, dk, dv, cap, out, scores, M, H, HKV, D, pos0, window, scale, 0);
+            bad += report(window > 0 ? "attention (window 9, wrapped ring)" : "attention (global)", rel_err(d.down(out, (size_t)M * H * D), ref), 1e-4);
+        }
+    }
+
+    {   // gate, SwiGLU, logit finish, half store, Q8_0 embedding
+        const size_t n = 4099;
+        auto a = rnd(n, g, 2.0f), b = rnd(n, g, 2.0f);
+        std::vector<float> rg(n), rs(n), rl(n);
+        for (size_t i = 0; i < n; ++i) {
+            rg[i] = bf16_round((float)(a[i] / (1.0 + std::exp(-(double)b[i]))));
+            rs[i] = bf16_round((float)(a[i] / (1.0 + std::exp(-(double)a[i])) * b[i]));
+            rl[i] = (float)(20.0 * std::tanh((double)a[i] * 3.5 / 20.0));
+        }
+        float* da = d.up(a); float* db = d.up(b);
+        __nv_bfloat16* ob = d.make<__nv_bfloat16>(n);
+        auto as_f = [](const std::vector<__nv_bfloat16>& h) { std::vector<float> f(h.size()); for (size_t i = 0; i < h.size(); ++i) f[i] = __bfloat162float(h[i]); return f; };
+        mg_gate_bf16(da, db, ob, (int64_t)n, 0);
+        bad += report("gate: a * sigmoid(g)", rel_err(as_f(d.down(ob, n)), rg), 5e-3);
+        mg_swiglu_bf16(da, db, ob, (int64_t)n, 0);
+        bad += report("SwiGLU: silu(gate) * up", rel_err(as_f(d.down(ob, n)), rs), 5e-3);
+        float* dl = d.up(a);
+        mg_logit_finish(dl, 3.5f, 20.0f, (int64_t)n, 0);
+        bad += report("logit scale + soft cap", rel_err(d.down(dl, n), rl), 1e-5);
+
+        const int M = 3, N = 96, cap = 4;  // rows land in slots 3, 0, 1
+        auto x = rnd((size_t)M * N, g);
+        float* dx = d.up(x);
+        __half* oh = d.make<__half>((size_t)cap * N);
+        mg_store_half(dx, oh, 7, cap, M, N, 0);
+        auto hh = d.down(oh, (size_t)cap * N);
+        std::vector<float> got, want;
+        for (int m = 0; m < M; ++m) for (int i = 0; i < N; ++i) { got.push_back(__half2float(hh[(size_t)((7 + m) % cap) * N + i])); want.push_back(x[(size_t)m * N + i]); }
+        bad += report("value store (ring cache)", rel_err(got, want), 1e-3);
+
+        const int K = 96, V = 50, T = 4;
+        std::vector<uint8_t> tab((size_t)V * (K / 32) * 34);
+        std::vector<float> full((size_t)V * K);
+        for (int v = 0; v < V; ++v) for (int bl = 0; bl < K / 32; ++bl) {
+            uint8_t* p = &tab[((size_t)v * (K / 32) + bl) * 34];
+            const __half sc = __float2half(0.01f + 0.001f * (float)(g() % 50));
+            std::memcpy(p, &sc, 2);
+            for (int i = 0; i < 32; ++i) {
+                const int8_t qv = (int8_t)((int)(g() % 255) - 127);
+                p[2 + i] = (uint8_t)qv;
+                full[(size_t)v * K + bl * 32 + i] = __half2float(sc) * (float)qv;
+            }
+        }
+        const std::vector<int32_t> toks = {49, 0, 17, 17};
+        std::vector<float> re((size_t)T * K);
+        for (int t = 0; t < T; ++t) for (int i = 0; i < K; ++i) re[(size_t)t * K + i] = full[(size_t)toks[(size_t)t] * K + i];
+        uint8_t* dt = d.up(tab); int32_t* dtk = d.up(toks);
+        float* oe = d.make<float>((size_t)T * K);
+        mg_embed(dt, true, dtk, oe, T, K, 0);
+        bad += report("Q8_0 embedding rows", rel_err(d.down(oe, (size_t)T * K), re), 1e-6);
+    }
+
+    {   // Q8_0 weights times 7..16 activation rows: against the float product of the dequantized operands
+        const int N = 70, K = 160;
+        std::vector<uint8_t> w((size_t)N * (K / 32) * 34);
+        std::vector<float> wf((size_t)N * K);
+        for (int r = 0; r < N; ++r) for (int bl = 0; bl < K / 32; ++bl) {
+            uint8_t* p = &w[((size_t)r * (K / 32) + bl) * 34];
+            const __half sc = __float2half(0.005f + 0.0005f * (float)(g() % 40));
+            std::memcpy(p, &sc, 2);
+            for (int i = 0; i < 32; ++i) {
+                const int8_t qv = (int8_t)((int)(g() % 255) - 127);
+                p[2 + i] = (uint8_t)qv;
+                wf[(size_t)r * K + bl * 32 + i] = __half2float(sc) * (float)qv;
+            }
+        }
+        uint8_t* dw = d.up(w);
+        double worst = 0.0;
+        for (int M : {7, 8, 9, 12, 13, 16}) {
+            auto a = rnd((size_t)M * K, g);
+            std::vector<__nv_bfloat16> ab(a.size());
+            for (size_t i = 0; i < a.size(); ++i) { ab[i] = __float2bfloat16(a[i]); a[i] = __bfloat162float(ab[i]); }
+            __nv_bfloat16* da = d.up(ab);
+            uint8_t* img = d.make<uint8_t>(strata::nemochonk::nc_act_img_col_bytes(K) * (size_t)M);
+            float* c = d.make<float>((size_t)M * N);
+            strata::nemochonk::nc_quant_bf16_to_act_img(da, img, M, K, 0);
+            mg_q8_0_rows_f32(dw, img, c, M, N, K, 0);
+            std::vector<float> ref((size_t)M * N);
+            for (int m = 0; m < M; ++m) for (int r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (int i = 0; i < K; ++i) acc += (double)wf[(size_t)r * K + i] * a[(size_t)m * K + i];
+                ref[(size_t)m * N + r] = (float)acc;
+            }
+            worst = std::max(worst, rel_err(d.down(c, (size_t)M * N), ref));
+        }
+        // the activations are rounded to 8 bits per block of 32 before the product
+        bad += report("Q8_0 x 7..16 rows (int8)", worst, 2e-2);
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("  a device error occurred\n"); ++bad; }
+    return bad;
+}
+
 int main() {
     int bad = 0;
     bad += test_sampler();
+    bad += test_kernels();
     std::printf(bad == 0 ? "mg_unit_test: all passed\n" : "mg_unit_test: FAILED\n");
     return bad != 0;
 }
