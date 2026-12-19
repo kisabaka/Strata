@@ -13,6 +13,20 @@
 
 namespace strata::muse_glimmer {
 
+/// Metadata lookup by C string. Not inlined, so every key stays one whole NUL-terminated string in the binary
+/// (inlined std::string construction splits literals into 16-byte pieces that the release symbol checks misread).
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+inline const strata::nemochonk::GgufMetaVal* mg_meta(const strata::nemochonk::NcGgufDir& g, const char* prefix,
+                                                     const char* key) {
+    std::string k(prefix);
+    k += key;
+    return g.get_meta(k);
+}
+
 struct MgConfig {
     int n_layer = 0;
     int n_embd = 0;
@@ -37,18 +51,18 @@ struct MgConfig {
 
     bool load(const strata::nemochonk::NcGgufDir& g, std::string& err) {
         using strata::nemochonk::GgufMetaVal;
-        const GgufMetaVal* a = g.get_meta("general.architecture");
+        const GgufMetaVal* a = mg_meta(g, "", "general.architecture");
         if (a == nullptr || a->str != "muse-glimmer") {
             err = "not a Muse-Glimmer GGUF (general.architecture is '" + (a ? a->str : std::string("missing")) + "')";
             return false;
         }
-        const std::string p = "muse-glimmer.";
+        const char* p = "muse-glimmer.";
         auto geti = [&](const char* k, int def) {
-            const GgufMetaVal* v = g.get_meta(p + k);
+            const GgufMetaVal* v = mg_meta(g, p, k);
             return v ? (int)v->as_i64(def) : def;
         };
         auto getf = [&](const char* k, float def) {
-            const GgufMetaVal* v = g.get_meta(p + k);
+            const GgufMetaVal* v = mg_meta(g, p, k);
             return v ? (float)v->as_f64(def) : def;
         };
         n_layer = geti("block_count", 0);
@@ -63,10 +77,10 @@ struct MgConfig {
         rope_base = getf("rope.freq_base_swa", getf("rope.freq_base", 10000.0f));
         logit_scale = getf("logit_scale", 1.0f);
         softcap = getf("final_logit_softcapping", 0.0f);
-        if (const GgufMetaVal* n = g.get_meta("general.name")) name = n->str;
-        if (const GgufMetaVal* v = g.get_meta("tokenizer.ggml.bos_token_id")) bos = (int)v->as_i64(-1);
-        if (const GgufMetaVal* v = g.get_meta("tokenizer.ggml.eos_token_id")) eos = (int)v->as_i64(-1);
-        if (const GgufMetaVal* v = g.get_meta("tokenizer.ggml.eot_token_id")) eot = (int)v->as_i64(-1);
+        if (const GgufMetaVal* n = mg_meta(g, "", "general.name")) name = n->str;
+        if (const GgufMetaVal* v = mg_meta(g, "", "tokenizer.ggml.bos_token_id")) bos = (int)v->as_i64(-1);
+        if (const GgufMetaVal* v = mg_meta(g, "", "tokenizer.ggml.eos_token_id")) eos = (int)v->as_i64(-1);
+        if (const GgufMetaVal* v = mg_meta(g, "", "tokenizer.ggml.eot_token_id")) eot = (int)v->as_i64(-1);
 
         if (n_layer <= 0 || n_embd <= 0 || n_ff <= 0 || n_head <= 0 || n_head_kv <= 0 || head_dim <= 0) {
             err = "Muse-Glimmer GGUF is missing a size (layers, width, FFN, heads or head size)";
@@ -82,7 +96,7 @@ struct MgConfig {
         }
 
         is_swa.assign((size_t)n_layer, 0);
-        const GgufMetaVal* pat = g.get_meta(p + "attention.sliding_window_pattern");
+        const GgufMetaVal* pat = mg_meta(g, p, "attention.sliding_window_pattern");
         if (pat != nullptr && (int)pat->arr_i64.size() == n_layer) {
             for (int i = 0; i < n_layer; ++i) is_swa[(size_t)i] = pat->arr_i64[(size_t)i] != 0 ? 1 : 0;
         } else if (pat != nullptr && !pat->arr_i64.empty()) {
