@@ -116,6 +116,7 @@ def main():
     ap.add_argument('--head-dim', type=int, default=32)
     ap.add_argument('--window', type=int, default=16)
     ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--pad-dims', action='store_true', help='write every shape with 4 entries, padded with 1s, as some real files do')
     a = ap.parse_args()
     for v in (a.embd, a.ff, a.heads * a.head_dim, a.kv_heads * a.head_dim):
         if v % 32:
@@ -183,6 +184,8 @@ def main():
     head = b'GGUF' + struct.pack('<IQQ', 3, len(tensors), len(meta)) + b''.join(meta)
     infos, off = [], 0
     for name, dims, ty, data in tensors:
+        if a.pad_dims:
+            dims = dims + [1] * (4 - len(dims))
         infos.append(s(name) + struct.pack('<I', len(dims)) + b''.join(struct.pack('<Q', d) for d in dims) +
                      struct.pack('<IQ', ty, off))
         off += (len(data) + ALIGN - 1) // ALIGN * ALIGN

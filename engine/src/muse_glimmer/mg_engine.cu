@@ -43,7 +43,7 @@ bool MgEngine::load_linear(const NcGgufDir& g, const std::string& name, int n_in
         err = "missing tensor " + name;
         return false;
     }
-    if (ti->dims.size() != 2 || ti->dims[0] != n_in || ti->dims[1] != n_out) {
+    if (!mg_is_matrix(*ti, n_in, n_out)) {
         err = "unexpected shape for " + name;
         return false;
     }

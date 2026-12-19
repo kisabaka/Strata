@@ -27,6 +27,14 @@ inline const strata::nemochonk::GgufMetaVal* mg_meta(const strata::nemochonk::Nc
     return g.get_meta(k);
 }
 
+/// True when a tensor is an [n_in, n_out] matrix. Files written by some converters pad the shape with 1s
+/// ([6656, 202048, 1, 1]), so trailing 1s are ignored.
+inline bool mg_is_matrix(const strata::nemochonk::GgufTensorInfo& ti, int64_t n_in, int64_t n_out) {
+    size_t nd = ti.dims.size();
+    while (nd > 2 && ti.dims[nd - 1] == 1) --nd;
+    return nd == 2 && ti.dims[0] == n_in && ti.dims[1] == n_out;
+}
+
 struct MgConfig {
     int n_layer = 0;
     int n_embd = 0;
@@ -110,7 +118,7 @@ struct MgConfig {
         }
 
         const strata::nemochonk::GgufTensorInfo* te = g.find("token_embd.weight");
-        if (te == nullptr || te->dims.size() != 2 || te->dims[0] != n_embd) {
+        if (te == nullptr || te->dims.size() < 2 || !mg_is_matrix(*te, n_embd, te->dims[1])) {
             err = "Muse-Glimmer GGUF has no usable token_embd.weight";
             return false;
         }
