@@ -7,6 +7,9 @@
 //            a row's result bit for bit the same at every batch size, the BF16 dequantization exact.
 #include "mg_kernels.cuh"
 #include "mg_nvfp4.cuh"
+#include "mg_fp4_gemm.cuh"
+
+#include <cuda_fp8.h>
 #include "nc_gguf.hpp"
 #include "mg_sampling.hpp"
 #include "nc_kernels.cuh"
@@ -471,6 +474,79 @@ static int test_kernels() {
             for (int i = 0; i < K; ++i) wref[(size_t)r * K + i] = wf[(size_t)r * K + i] * rs[(size_t)r];
         }
         bad += report("NVFP4 -> Q8_0 copy (scale included)", rel_err(gq, wref), 1e-2);
+    }
+    if (!mg_fp4_gemm_available()) {
+        std::printf("  W4A4 (FP4 tensor cores): not on this card or build, skipped\n");
+    } else {   // W4A4: activations rounded to NVFP4 with a static global scale, products on the FP4 tensor cores
+        const int N = 256, K = 1024, M = 200, nb = K / 64;
+        const float gs = 0.02f;
+        std::vector<uint8_t> w((size_t)N * nb * 36);
+        std::uniform_int_distribution<int> byte(0, 255), sc(0x28, 0x47);
+        for (size_t b = 0; b < (size_t)N * nb; ++b) {
+            for (int s2 = 0; s2 < 4; ++s2) w[b * 36 + s2] = (uint8_t)sc(g);
+            for (int j = 4; j < 36; ++j) w[b * 36 + j] = (uint8_t)byte(g);
+        }
+        std::vector<float> rs((size_t)N);
+        for (int r = 0; r < N; ++r) rs[(size_t)r] = 0.5f + 0.01f * (float)(r % 7);
+        std::vector<float> wf((size_t)N * K);
+        for (int r = 0; r < N; ++r)
+            strata::nemochonk::nc_dq::dequant_row_f32(strata::nemochonk::NcQuantType::NVFP4, w.data() + (size_t)r * nb * 36,
+                                                      wf.data() + (size_t)r * K, K);
+        auto af = rnd((size_t)M * K, g);
+        std::vector<__nv_bfloat16> ab(af.size());
+        for (size_t i = 0; i < af.size(); ++i) { ab[i] = __float2bfloat16(af[i]); af[i] = __bfloat162float(ab[i]); }
+        __nv_bfloat16* da = d.up(ab);
+        uint8_t* dq = d.make<uint8_t>((size_t)M * K / 2);
+        uint8_t* ds = d.make<uint8_t>((size_t)M * K / 16);
+        mg_quant_act_nvfp4(da, M, K, gs, dq, ds, 0);
+        const auto hq = d.down(dq, (size_t)M * K / 2), hs = d.down(ds, (size_t)M * K / 16);
+        // the activations as the tensor cores see them; the scales must be the rounded amax / (6 gs)
+        static const float e2m1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        std::vector<float> aq((size_t)M * K);
+        size_t scale_bad = 0;
+        for (size_t G = 0; G < (size_t)M * K / 16; ++G) {
+            __nv_fp8_e4m3 s8;
+            s8.__x = hs[G];
+            const float sd = (float)s8;
+            float am = 0.0f;
+            for (int j = 0; j < 16; ++j) am = std::max(am, std::fabs(af[G * 16 + (size_t)j]));
+            if (__nv_fp8_e4m3(std::min(am / gs / 6.0f, 448.0f)).__x != hs[G]) ++scale_bad;
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t b = hq[G * 8 + (size_t)j];
+                const int lo = b & 15, hi = b >> 4;
+                aq[G * 16 + (size_t)j] = (lo & 8 ? -1.0f : 1.0f) * e2m1[lo & 7] * sd * gs;
+                aq[G * 16 + (size_t)j + 8] = (hi & 8 ? -1.0f : 1.0f) * e2m1[hi & 7] * sd * gs;
+            }
+        }
+        bad += report("NVFP4 activations: block scales", (double)scale_bad, 0.0);
+        bad += report("NVFP4 activations: round trip", rel_err(aq, af), 0.15);
+        uint8_t* dg = d.up(w); float* drs = d.up(rs);
+        uint8_t* dw = d.make<uint8_t>(w.size());
+        mg_nvfp4_to_fragment_order(dg, dw, N, K, 0);
+        float* y = d.make<float>((size_t)M * N);
+        mg_fp4_gemm_f32(dw, drs, gs, dq, ds, y, M, N, K, 0);
+        std::vector<float> ref((size_t)M * N);
+        for (int m = 0; m < M; ++m) for (int r = 0; r < N; ++r) {
+            double acc = 0.0;
+            for (int i = 0; i < K; ++i) acc += (double)wf[(size_t)r * K + i] * aq[(size_t)m * K + i];
+            ref[(size_t)m * N + r] = (float)(acc * rs[(size_t)r]);
+        }
+        bad += report("W4A4 product (FP4 tensor cores)", rel_err(d.down(y, (size_t)M * N), ref), 1e-5);
+        uint8_t* dil = d.make<uint8_t>(w.size());
+        mg_interleave8_rows(dg, dil, N, (size_t)nb * 36, 0);
+        mg_nvfp4_to_fragment_order(dil, dw, N, K, 0);
+        std::vector<float> rsi((size_t)N);
+        for (int p2 = 0; p2 < N; ++p2) rsi[(size_t)p2] = rs[(size_t)((p2 & 15) < 8 ? 0 : N / 2) + 8 * (p2 >> 4) + (p2 & 7)];
+        __nv_bfloat16* hg = d.make<__nv_bfloat16>((size_t)M * N / 2);
+        mg_fp4_gemm_swiglu(dw, d.up(rsi), gs, dq, ds, hg, M, N, K, 0);
+        const auto got = d.down(hg, (size_t)M * N / 2);
+        std::vector<float> gf(got.size()), rg(got.size());
+        for (int m = 0; m < M; ++m) for (int f = 0; f < N / 2; ++f) {
+            const double gt = ref[(size_t)m * N + f], up = ref[(size_t)m * N + f + N / 2];
+            rg[(size_t)m * (N / 2) + f] = (float)(gt / (1.0 + std::exp(-gt)) * up);
+            gf[(size_t)m * (N / 2) + f] = __bfloat162float(got[(size_t)m * (N / 2) + f]);
+        }
+        bad += report("W4A4 gate | up -> SwiGLU (BF16)", rel_err(gf, rg), 5e-3);
     }
     if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("  a device error occurred\n"); ++bad; }
     return bad;

@@ -124,6 +124,12 @@ class MgEngine {
                      const std::vector<int>& n_outs, int n_in, strata::nemochonk::NcLinearWeight& w, std::string& err,
                      bool glu = false);
     bool ff_glu_ = false;  ///< the FFN gate | up matrices are NVFP4 with interleaved rows
+    /// Prompt batches run the FFN W4A4 on the FP4 tensor cores (NVFP4 file with `.input_scale`, sm_120a build and card;
+    /// STRATA_MG_W4A4=0 keeps BF16): activations rounded with the release's static input scales.
+    bool ff_w4a4_ = false;
+    std::unordered_map<const void*, float> nvfp4_in_scale_;  ///< an NVFP4 matrix's `.input_scale`, by its weights
+    uint8_t* act_q_ = nullptr;   ///< W4A4 activation codes [chunk][max(E, F) / 2]
+    uint8_t* act_s_ = nullptr;   ///< and their scales [chunk][max(E, F) / 16]
     bool load_vec(const strata::nemochonk::NcGgufDir& g, const std::string& name, int n, float*& dst, std::string& err);
     void linear(const __nv_bfloat16* a, const strata::nemochonk::NcLinearWeight& w, float* c, int m);
     void linear_img(const uint8_t* img, const strata::nemochonk::NcLinearWeight& w, float* c, int m);

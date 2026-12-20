@@ -38,6 +38,7 @@ int usage() {
         "  --tokens 1,2,3          token ids to run\n"
         "  --tokens-file <file>    token ids as raw little-endian int32\n"
         "  --dump-logits <file>    write the last row's logits as raw float32\n"
+        "  --score-prefill         with --score: the text before each stream's first scored row runs as a prompt\n"
         "  --score REQ OUT         score token streams for a quality reference: REQ and OUT in the format of\n"
         "                          Basalt's quality-suite projection (rows teacher-forced 16 at a time, through\n"
         "                          the decode path)\n"
@@ -83,6 +84,7 @@ int main(int argc, char** argv) {
     std::string model, tokens_arg, tokens_file, dump_logits, draft_pack, gen_out, score_req, score_out;
     int gen = 0, draft_max = 7;
     bool draft_tree = false;
+    bool score_prefill = false;
     bool info = false, bench = false, all_logits = false, serve = false, profile = false, ref_attn = false;
     std::string stop_ids_arg;
     int ctx = 4096, chunk = 2048, device = 0, pp = 512, tg = 64, repeats = 3, split = -1, swa_keep = 8192;
@@ -103,6 +105,7 @@ int main(int argc, char** argv) {
         else if (a == "--tokens-file") ok = next(tokens_file);
         else if (a == "--dump-logits") ok = next(dump_logits);
         else if (a == "--score") ok = next(score_req) && next(score_out);
+        else if (a == "--score-prefill") score_prefill = true;
         else if (a == "--split") ok = nexti(split);
         else if (a == "--gen") ok = nexti(gen);
         else if (a == "--gen-out") ok = next(gen_out);
@@ -183,7 +186,18 @@ int main(int argc, char** argv) {
             eng.truncate(0);
             size_t ri = 0;
             std::vector<double> lp((size_t)V);
-            for (int p0 = 0; p0 < n && n <= eng.n_ctx(); p0 += B) {
+            int p0 = 0;
+            if (score_prefill && !pos.empty() && n <= eng.n_ctx()) {
+                // the text before the first scored row as a prompt (prompt-path products), then the rest as before
+                const int pre = pos[0];
+                for (int q0 = 0; q0 < pre;) {
+                    const int len = std::min(eng.chunk(), pre - q0);
+                    if (!eng.eval(st.data() + q0, len, 0, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
+                    q0 += len;
+                }
+                p0 = pre;
+            }
+            for (; p0 < n && n <= eng.n_ctx(); p0 += B) {
                 const int len = std::min(B, n - p0);
                 const bool want = ri < pos.size() && pos[ri] < p0 + len;
                 if (!eng.eval(st.data() + p0, len, want ? len : 0, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }

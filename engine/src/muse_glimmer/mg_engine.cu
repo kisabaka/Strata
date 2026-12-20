@@ -6,6 +6,7 @@
 #endif
 #include "mg_kernels.cuh"
 #include "mg_nvfp4.cuh"
+#include "mg_fp4_gemm.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -130,10 +131,26 @@ bool MgEngine::load_linear(const NcGgufDir& g, const std::vector<std::string>& n
             for (int p = 0; p < rows; ++p) il[(size_t)p] = rs[(size_t)((p & 15) < 8 ? 0 : half) + 8 * (p >> 4) + (p & 7)];
             rs.swap(il);
         }
+        // the static input scale, when every part has one and they agree (W4A4 prompt products)
+        float in_scale = 0.0f;
+        bool in_ok = true;
+        {
+            bool& ok = in_ok;
+            for (size_t i = 0; i < names.size() && ok; ++i) {
+                const std::string sn = names[i].substr(0, names[i].size() - std::strlen(".weight")) + ".input_scale";
+                const GgufTensorInfo* si = g.find(sn);
+                float v = 0.0f;
+                std::string e2;
+                ok = si != nullptr && si->qtype == NcQuantType::F32 && si->nbytes == sizeof(float) &&
+                     g.read_tensor(sn, &v, sizeof(float), e2) && v > 0.0f && (i == 0 || v == in_scale);
+                in_scale = v;
+            }
+        }
         float* d_rs = nullptr;
         if (!dev_alloc(d_rs, rs.size(), owned_, err, "NVFP4 scales")) return false;
         cudaMemcpy(d_rs, rs.data(), rs.size() * sizeof(float), cudaMemcpyHostToDevice);
         nvfp4_scale_[dev] = d_rs;
+        if (in_ok) nvfp4_in_scale_[dev] = in_scale;
         // the few-row kernel reads the weights in fragment order
         uint8_t* tmp = nullptr;
         if (cudaMalloc(&tmp, total) != cudaSuccess) {
@@ -260,6 +277,19 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
     if (!dev_alloc(o_, C * E, owned_, err, "work buffers")) return false;
     if (!dev_alloc(a_ff_, C * 2 * F, owned_, err, "work buffers")) return false;
     if (!dev_alloc(ff_bf_, C * F, owned_, err, "work buffers")) return false;
+    {
+        const char* e = std::getenv("STRATA_MG_W4A4");
+        ff_w4a4_ = ff_glu_ && !(e != nullptr && e[0] == '0') && mg_fp4_gemm_available() &&
+                   mg_fp4_gemm_shape_ok(2 * F, E) && mg_fp4_gemm_shape_ok(E, F);
+        for (const MgLayer& l : layers_)
+            ff_w4a4_ = ff_w4a4_ && nvfp4_in_scale_.count(l.w_ff.raw) != 0 && nvfp4_in_scale_.count(l.ffn_down.raw) != 0 &&
+                       l.ffn_down.qtype == NcQuantType::NVFP4;
+        if (ff_w4a4_) {
+            const size_t K = (size_t)std::max(E, F);
+            if (!dev_alloc(act_q_, C * K / 2, owned_, err, "work buffers")) return false;
+            if (!dev_alloc(act_s_, C * K / 16, owned_, err, "work buffers")) return false;
+        }
+    }
 
     // attention scores: rows of one eval are attended in groups that fit this scratch
     const size_t per_row_global = (size_t)cfg_.n_head * (size_t)n_ctx_;
@@ -532,6 +562,12 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
             // NVFP4 decode and verify: gate | up and SwiGLU in one kernel
             mg_nvfp4_rows_swiglu(l.w_ff.raw, nvfp4_scale_.at(l.w_ff.raw), h_bf_, ff_bf_, n, 2 * F, E, s);
             mark(kStLinFfn);
+        } else if (ff_w4a4_ && !img) {
+            // a prompt batch: W4A4 on the FP4 tensor cores, SwiGLU in the gate | up product's epilogue
+            const float gs = nvfp4_in_scale_.at(l.w_ff.raw);
+            mg_quant_act_nvfp4(h_bf_, n, E, gs, act_q_, act_s_, s);
+            mg_fp4_gemm_swiglu(static_cast<const uint8_t*>(l.w_ff.raw), nvfp4_scale_.at(l.w_ff.raw), gs, act_q_, act_s_, ff_bf_, n, 2 * F, E, s);
+            mark(kStLinFfn);
         } else {
             run(l.w_ff, h_bf_, a_ff_);  // gate | up
             mark(kStLinFfn);
@@ -539,7 +575,13 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
             else mg_swiglu_bf16(a_ff_, a_ff_ + F, 2 * F, img ? nullptr : ff_bf_, n, F, s, act);
         }
         mark(kStSwiglu);
-        run(l.ffn_down, ff_bf_, o_);
+        if (ff_w4a4_ && !img && n > kMgQ8RowsMax) {
+            const float gs = nvfp4_in_scale_.at(l.ffn_down.raw);
+            mg_quant_act_nvfp4(ff_bf_, n, F, gs, act_q_, act_s_, s);
+            mg_fp4_gemm_f32(static_cast<const uint8_t*>(l.ffn_down.raw), nvfp4_scale_.at(l.ffn_down.raw), gs, act_q_, act_s_, o_, n, E, F, s);
+        } else {
+            run(l.ffn_down, ff_bf_, o_);
+        }
         mark(kStLinDown);
         // ... and the norm that starts the next layer, or the output norm after the last one
         const bool last = il + 1 == cfg_.n_layer;

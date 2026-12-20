@@ -70,6 +70,24 @@ target_include_directories(muse_glimmer_core PUBLIC
 )
 target_link_libraries(muse_glimmer_core PUBLIC CUDA::cudart CUDA::cublas Threads::Threads)
 
+# The W4A4 prompt products use the block-scaled FP4 MMA, which only the arch-specific sm_120a / sm_121a targets have:
+# this file is built for the Blackwell entries of the list, mapped to their "a" form (stubs for any other card).
+include("${_mg_engine_root}/src/inkling2/cuda/ink_sm120a.cmake")
+if(_mg_target_cuda_archs)
+  ink_sm120a_archs(_mg_fp4_archs ${_mg_target_cuda_archs})
+else()
+  ink_sm120a_archs(_mg_fp4_archs ${CMAKE_CUDA_ARCHITECTURES})
+endif()
+add_library(muse_glimmer_fp4 STATIC mg_fp4_gemm.cu)
+target_include_directories(muse_glimmer_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(muse_glimmer_fp4 PROPERTIES CUDA_ARCHITECTURES "${_mg_fp4_archs}")
+target_compile_options(muse_glimmer_fp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+target_link_libraries(muse_glimmer_fp4 PUBLIC CUDA::cudart)
+if(MSVC)
+  set_target_properties(muse_glimmer_fp4 PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+endif()
+target_link_libraries(muse_glimmer_core PUBLIC muse_glimmer_fp4)
+
 # Speculative decoding uses the main engine's DFlash2 drafter (strata::core::Dflash2Drafter), so it is only there
 # when this directory is built as part of the Strata engine (-DSTRATA_BUILD_MUSE_GLIMMER=ON on a GPU build).
 target_sources(muse_glimmer_core PRIVATE mg_draft.cpp)
