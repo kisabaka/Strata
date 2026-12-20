@@ -547,6 +547,41 @@ static int test_kernels() {
             gf[(size_t)m * (N / 2) + f] = __bfloat162float(got[(size_t)m * (N / 2) + f]);
         }
         bad += report("W4A4 gate | up -> SwiGLU (BF16)", rel_err(gf, rg), 5e-3);
+        {   // a global scale per token (no static scale): the same product with token_scale[m]
+            float* dt = d.make<float>((size_t)M);
+            mg_quant_act_nvfp4_rows(da, M, K, dq, ds, dt, 0);
+            const auto tq = d.down(dq, (size_t)M * K / 2), tsc = d.down(ds, (size_t)M * K / 16);
+            const auto tt = d.down(dt, (size_t)M);
+            std::vector<float> at((size_t)M * K);
+            double tok_bad = 0.0;
+            for (int m = 0; m < M; ++m) {
+                float am = 0.0f;
+                for (int i = 0; i < K; ++i) am = std::max(am, std::fabs(af[(size_t)m * K + i]));
+                tok_bad = std::max(tok_bad, std::fabs((double)tt[(size_t)m] - am / (6.0 * 448.0)) / (am / (6.0 * 448.0)));
+                for (int G = 0; G < K / 16; ++G) {
+                    const size_t gi = (size_t)m * (K / 16) + (size_t)G;
+                    __nv_fp8_e4m3 s8;
+                    s8.__x = tsc[gi];
+                    const float sd = (float)s8 * tt[(size_t)m];
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t b = tq[gi * 8 + (size_t)j];
+                        at[gi * 16 + (size_t)j] = (b & 8 ? -1.0f : 1.0f) * e2m1[b & 7] * sd;
+                        at[gi * 16 + (size_t)j + 8] = (b & 128 ? -1.0f : 1.0f) * e2m1[(b >> 4) & 7] * sd;
+                    }
+                }
+            }
+            bad += report("NVFP4 activations, per-token scale", tok_bad, 1e-6);
+            bad += report("NVFP4 activations, per-token round trip", rel_err(at, af), 0.15);
+            mg_nvfp4_to_fragment_order(dg, dw, N, K, 0);
+            mg_fp4_gemm_f32(dw, drs, 0.0f, dq, ds, y, M, N, K, 0, dt);
+            std::vector<float> rt((size_t)M * N);
+            for (int m = 0; m < M; ++m) for (int r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (int i = 0; i < K; ++i) acc += (double)wf[(size_t)r * K + i] * at[(size_t)m * K + i];
+                rt[(size_t)m * N + r] = (float)(acc * rs[(size_t)r]);
+            }
+            bad += report("W4A4 product, per-token scale", rel_err(d.down(y, (size_t)M * N), rt), 1e-5);
+        }
     }
     if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("  a device error occurred\n"); ++bad; }
     return bad;

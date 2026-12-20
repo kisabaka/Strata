@@ -42,10 +42,9 @@ __global__ void k_fp4_probe(int* out) {
 #endif
 }
 
-__global__ void __launch_bounds__(256) k_quant_act(const __nv_bfloat16* __restrict__ x, int K, float gs, float inv_gs,
-                                                   uint8_t* __restrict__ q, uint8_t* __restrict__ sc, long long n) {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
+// One 16-value group i of x: codes q[8 i ..] and scale sc[i], global scale gs.
+__device__ __forceinline__ void quant_group(const __nv_bfloat16* __restrict__ x, long long i, float gs, float inv_gs,
+                                            uint8_t* __restrict__ q, uint8_t* __restrict__ sc) {
     const uint4* p = reinterpret_cast<const uint4*>(x + i * 16);
     const uint4 u0 = p[0], u1 = p[1];
     const __nv_bfloat162* h0 = reinterpret_cast<const __nv_bfloat162*>(&u0);
@@ -80,6 +79,36 @@ __global__ void __launch_bounds__(256) k_quant_act(const __nv_bfloat16* __restri
     sc[i] = s8.__x;
 }
 
+__global__ void __launch_bounds__(256) k_quant_act(const __nv_bfloat16* __restrict__ x, int K, float gs, float inv_gs,
+                                                   uint8_t* __restrict__ q, uint8_t* __restrict__ sc, long long n) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) quant_group(x, i, gs, inv_gs, q, sc);
+}
+
+// One block per row: the row's global scale amax / (6 * 448) (so the largest block scale is 448), then its groups.
+__global__ void __launch_bounds__(256) k_quant_act_rows(const __nv_bfloat16* __restrict__ x, int K, uint8_t* __restrict__ q,
+                                                        uint8_t* __restrict__ sc, float* __restrict__ gtok) {
+    __shared__ float red[8];
+    const long long m = blockIdx.x;
+    const __nv_bfloat162* row = reinterpret_cast<const __nv_bfloat162*>(x + m * K);
+    float am = 0.0f;
+    for (int i = threadIdx.x; i < K / 2; i += blockDim.x) {
+        const float2 v = __bfloat1622float2(row[i]);
+        am = fmaxf(am, fmaxf(fabsf(v.x), fabsf(v.y)));
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = am;
+    __syncthreads();
+    am = red[0];
+    #pragma unroll
+    for (int w = 1; w < 8; ++w) am = fmaxf(am, red[w]);
+    const float gs = am > 0.0f ? am * (1.0f / (6.0f * 448.0f)) : 1.0f;
+    if (threadIdx.x == 0) gtok[m] = gs;
+    const long long g0 = m * (K / 16);
+    for (int i = threadIdx.x; i < K / 16; i += blockDim.x) quant_group(x, g0 + i, gs, 1.0f / gs, q, sc);
+}
+
 #if defined(MG_FP4_DEV)
 __device__ __forceinline__ void cp8(uint32_t d, const void* s) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(d), "l"(s));
@@ -108,7 +137,8 @@ template <bool GLU>
 __global__ void __launch_bounds__(kThreads, 2) k_fp4_gemm(const uint8_t* __restrict__ W, const float* __restrict__ rs,
                                                          float gs, const uint8_t* __restrict__ aq,
                                                          const uint8_t* __restrict__ asc, float* __restrict__ y,
-                                                         __nv_bfloat16* __restrict__ h, int M, int N, int K) {
+                                                         __nv_bfloat16* __restrict__ h, int M, int N, int K,
+                                                         const float* __restrict__ gtok) {
 #if defined(MG_FP4_DEV)
     extern __shared__ __align__(128) unsigned char sm[];
     const uint32_t s0 = (uint32_t)__cvta_generic_to_shared(sm);
@@ -208,14 +238,15 @@ __global__ void __launch_bounds__(kThreads, 2) k_fp4_gemm(const uint8_t* __restr
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int row = n0 + (wr * 4 + i) * 16 + g;
-            const float s_lo = rs[row] * gs, s_hi = rs[row + 8] * gs;
+            const float r_lo = rs[row], r_hi = rs[row + 8];
             #pragma unroll
             for (int n = 0; n < 4; ++n)
                 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
                     const int m = t0 + wc * 32 + n * 8 + 2 * t + e;
                     if (m >= M) continue;
-                    const float lo = acc[i][n][e] * s_lo, hi = acc[i][n][2 + e] * s_hi;
+                    const float gm = gtok != nullptr ? gtok[m] : gs;
+                    const float lo = acc[i][n][e] * (r_lo * gm), hi = acc[i][n][2 + e] * (r_hi * gm);
                     if constexpr (GLU) {
                         h[(size_t)m * (N / 2) + n0 / 2 + (wr * 4 + i) * 8 + g] = __float2bfloat16_rn(lo / (1.0f + expf(-lo)) * hi);
                     } else {
@@ -226,19 +257,19 @@ __global__ void __launch_bounds__(kThreads, 2) k_fp4_gemm(const uint8_t* __restr
         }
     }
 #else
-    (void)W; (void)rs; (void)gs; (void)aq; (void)asc; (void)y; (void)h; (void)M; (void)N; (void)K;
+    (void)W; (void)rs; (void)gs; (void)aq; (void)asc; (void)y; (void)h; (void)M; (void)N; (void)K; (void)gtok;
 #endif
 }
 
 template <bool GLU>
 void launch(const uint8_t* W, const float* rs, float gs, const uint8_t* q, const uint8_t* sc, float* y,
-            __nv_bfloat16* h, int M, int N, int K, cudaStream_t s) {
+            __nv_bfloat16* h, int M, int N, int K, cudaStream_t s, const float* gtok) {
     static bool attr = false;
     if (!attr) {
         cudaFuncSetAttribute(k_fp4_gemm<GLU>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
         attr = true;
     }
-    k_fp4_gemm<GLU><<<dim3((unsigned)((M + kBN - 1) / kBN), (unsigned)(N / kBM)), kThreads, kSmem, s>>>(W, rs, gs, q, sc, y, h, M, N, K);
+    k_fp4_gemm<GLU><<<dim3((unsigned)((M + kBN - 1) / kBN), (unsigned)(N / kBM)), kThreads, kSmem, s>>>(W, rs, gs, q, sc, y, h, M, N, K, gtok);
 }
 }  // namespace
 
@@ -272,14 +303,18 @@ void mg_quant_act_nvfp4(const __nv_bfloat16* x, int M, int K, float input_scale,
     k_quant_act<<<(unsigned)((n + 255) / 256), 256, 0, s>>>(x, K, input_scale, 1.0f / input_scale, q, sc, n);
 }
 
+void mg_quant_act_nvfp4_rows(const __nv_bfloat16* x, int M, int K, uint8_t* q, uint8_t* sc, float* token_scale, cudaStream_t s) {
+    k_quant_act_rows<<<(unsigned)M, 256, 0, s>>>(x, K, q, sc, token_scale);
+}
+
 void mg_fp4_gemm_f32(const uint8_t* W, const float* row_scale, float input_scale, const uint8_t* q, const uint8_t* sc,
-                     float* y, int M, int N, int K, cudaStream_t s) {
-    launch<false>(W, row_scale, input_scale, q, sc, y, nullptr, M, N, K, s);
+                     float* y, int M, int N, int K, cudaStream_t s, const float* token_scale) {
+    launch<false>(W, row_scale, input_scale, q, sc, y, nullptr, M, N, K, s, token_scale);
 }
 
 void mg_fp4_gemm_swiglu(const uint8_t* W, const float* row_scale, float input_scale, const uint8_t* q, const uint8_t* sc,
                         __nv_bfloat16* h, int M, int N, int K, cudaStream_t s) {
-    launch<true>(W, row_scale, input_scale, q, sc, nullptr, h, M, N, K, s);
+    launch<true>(W, row_scale, input_scale, q, sc, nullptr, h, M, N, K, s, nullptr);
 }
 
 }  // namespace strata::muse_glimmer

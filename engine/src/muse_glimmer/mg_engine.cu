@@ -150,6 +150,7 @@ bool MgEngine::load_linear(const NcGgufDir& g, const std::vector<std::string>& n
         if (!dev_alloc(d_rs, rs.size(), owned_, err, "NVFP4 scales")) return false;
         cudaMemcpy(d_rs, rs.data(), rs.size() * sizeof(float), cudaMemcpyHostToDevice);
         nvfp4_scale_[dev] = d_rs;
+        if (std::all_of(rs.begin(), rs.end(), [&](float v) { return v == rs[0]; })) nvfp4_one_scale_[dev] = rs[0];
         if (in_ok) nvfp4_in_scale_[dev] = in_scale;
         // the few-row kernel reads the weights in fragment order
         uint8_t* tmp = nullptr;
@@ -205,6 +206,12 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
         return false;
     }
     device_ = device;
+    {
+        int ma = 0, mi = 0;
+        cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, device);
+        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, device);
+        sm_ = ma * 10 + mi;
+    }
     n_ctx_ = n_ctx;
     chunk_ = std::max(1, std::min(chunk, n_ctx));
     cudaStreamCreate(&stream_);
@@ -284,8 +291,13 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
         for (const MgLayer& l : layers_)
             ff_w4a4_ = ff_w4a4_ && nvfp4_in_scale_.count(l.w_ff.raw) != 0 && nvfp4_in_scale_.count(l.ffn_down.raw) != 0 &&
                        l.ffn_down.qtype == NcQuantType::NVFP4;
-        if (ff_w4a4_) {
-            const size_t K = (size_t)std::max(E, F);
+        const char* ea = std::getenv("STRATA_MG_W4A4_ATTN");
+        const MgLayer& l0 = layers_[0];
+        attn_w4a4_ = ea != nullptr && ea[0] == '1' && mg_fp4_gemm_available() && l0.w_in.qtype == NcQuantType::NVFP4 &&
+                     l0.wo.qtype == NcQuantType::NVFP4 && mg_fp4_gemm_shape_ok(l0.w_in.N, E) && mg_fp4_gemm_shape_ok(E, Q);
+        if (attn_w4a4_ && !dev_alloc(tok_scale_, C, owned_, err, "work buffers")) return false;
+        if (ff_w4a4_ || attn_w4a4_) {
+            const size_t K = (size_t)std::max(E, std::max(F, Q));
             if (!dev_alloc(act_q_, C * K / 2, owned_, err, "work buffers")) return false;
             if (!dev_alloc(act_s_, C * K / 16, owned_, err, "work buffers")) return false;
         }
@@ -337,8 +349,17 @@ void MgEngine::linear(const __nv_bfloat16* a, const NcLinearWeight& w, float* c,
         } else {
             // prompt chunks: the matrix as BF16 (exact) into the scratch, cuBLAS, then the matrix scale
             mg_nvfp4_to_bf16(w.raw, lin_scratch_, w.N, w.K, stream_);
-            strata::nemochonk::nc_bf16_linear_f32(cublas_, a, lin_scratch_, c, m, w.N, w.K, stream_, nullptr);
-            mg_scale_cols(c, rs, m, w.N, stream_);
+            const auto one = nvfp4_one_scale_.find(w.raw);
+            if (one != nvfp4_one_scale_.end() && sm_ >= 80) {
+                // one scale for the whole matrix: cuBLAS applies it (alpha), the same single FP32 multiply
+                cublasSetStream(cublas_, stream_);
+                const float alpha = one->second, beta = 0.0f;
+                cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, w.N, m, w.K, &alpha, lin_scratch_, CUDA_R_16BF, w.K, a,
+                             CUDA_R_16BF, w.K, &beta, c, CUDA_R_32F, w.N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            } else {
+                strata::nemochonk::nc_bf16_linear_f32(cublas_, a, lin_scratch_, c, m, w.N, w.K, stream_, nullptr);
+                mg_scale_cols(c, rs, m, w.N, stream_);
+            }
         }
         return;
     }
@@ -524,7 +545,13 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         const float* a_gate = a_in_ + Q;
 
         // attention: the normed input is in hb / act
-        run(l.w_in, h_bf_, a_in_);  // q | gate | k | v
+        if (attn_w4a4_ && !img && n > kMgQ8RowsMax) {  // q | gate | k | v
+            mg_quant_act_nvfp4_rows(h_bf_, n, E, act_q_, act_s_, tok_scale_, s);
+            mg_fp4_gemm_f32(static_cast<const uint8_t*>(l.w_in.raw), nvfp4_scale_.at(l.w_in.raw), 0.0f, act_q_, act_s_, a_in_, n,
+                            l.w_in.N, E, s, tok_scale_);
+        } else {
+            run(l.w_in, h_bf_, a_in_);  // q | gate | k | v
+        }
         mark(kStLinAttn);
         if (tc) {
             mg_qk_norm(a_in_, NIN, 2 * Q, 2 * Q + KD, l.q_norm, l.k_norm, cfg_.rms_eps, swa, cfg_.rope_base, n_past_,
@@ -552,7 +579,13 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
             mg_gate_bf16(att_, a_gate, NIN, att_bf_, n, Q, s);
             mark(kStGate);
         }
-        run(l.wo, att_bf_, o_);
+        if (attn_w4a4_ && !img && n > kMgQ8RowsMax) {
+            mg_quant_act_nvfp4_rows(att_bf_, n, Q, act_q_, act_s_, tok_scale_, s);
+            mg_fp4_gemm_f32(static_cast<const uint8_t*>(l.wo.raw), nvfp4_scale_.at(l.wo.raw), 0.0f, act_q_, act_s_, o_, n, E, Q, s,
+                            tok_scale_);
+        } else {
+            run(l.wo, att_bf_, o_);
+        }
         mark(kStLinOut);
 
         // feed-forward

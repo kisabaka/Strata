@@ -127,7 +127,13 @@ class MgEngine {
     /// Prompt batches run the FFN W4A4 on the FP4 tensor cores (NVFP4 file with `.input_scale`, sm_120a build and card;
     /// STRATA_MG_W4A4=0 keeps BF16): activations rounded with the release's static input scales.
     bool ff_w4a4_ = false;
-    std::unordered_map<const void*, float> nvfp4_in_scale_;  ///< an NVFP4 matrix's `.input_scale`, by its weights
+    /// The attention's input and output products W4A4 too, with a global scale per token (no static scale in the
+    /// file): STRATA_MG_W4A4_ATTN=1.
+    bool attn_w4a4_ = false;
+    float* tok_scale_ = nullptr;  ///< [chunk] the per-token global scales of the attention's W4A4 inputs
+    std::unordered_map<const void*, float> nvfp4_in_scale_;
+    std::unordered_map<const void*, float> nvfp4_one_scale_;
+    int sm_ = 0;  ///< the device's compute capability, major * 10 + minor  ///< the matrix scale, when every row has the same one  ///< an NVFP4 matrix's `.input_scale`, by its weights
     uint8_t* act_q_ = nullptr;   ///< W4A4 activation codes [chunk][max(E, F) / 2]
     uint8_t* act_s_ = nullptr;   ///< and their scales [chunk][max(E, F) / 16]
     bool load_vec(const strata::nemochonk::NcGgufDir& g, const std::string& name, int n, float*& dst, std::string& err);
