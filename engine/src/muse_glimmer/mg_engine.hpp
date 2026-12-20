@@ -128,7 +128,7 @@ class MgEngine {
     /// STRATA_MG_W4A4=0 keeps BF16): activations rounded with the release's static input scales.
     bool ff_w4a4_ = false;
     /// The attention's input and output products W4A4 too, with a global scale per token (no static scale in the
-    /// file): STRATA_MG_W4A4_ATTN=1.
+    /// file); STRATA_MG_W4A4_ATTN=0 keeps them BF16.
     bool attn_w4a4_ = false;
     float* tok_scale_ = nullptr;  ///< [chunk] the per-token global scales of the attention's W4A4 inputs
     std::unordered_map<const void*, float> nvfp4_in_scale_;

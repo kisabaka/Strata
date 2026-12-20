@@ -293,7 +293,7 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
                        l.ffn_down.qtype == NcQuantType::NVFP4;
         const char* ea = std::getenv("STRATA_MG_W4A4_ATTN");
         const MgLayer& l0 = layers_[0];
-        attn_w4a4_ = ea != nullptr && ea[0] == '1' && mg_fp4_gemm_available() && l0.w_in.qtype == NcQuantType::NVFP4 &&
+        attn_w4a4_ = !(ea != nullptr && ea[0] == '0') && mg_fp4_gemm_available() && l0.w_in.qtype == NcQuantType::NVFP4 &&
                      l0.wo.qtype == NcQuantType::NVFP4 && mg_fp4_gemm_shape_ok(l0.w_in.N, E) && mg_fp4_gemm_shape_ok(E, Q);
         if (attn_w4a4_ && !dev_alloc(tok_scale_, C, owned_, err, "work buffers")) return false;
         if (ff_w4a4_ || attn_w4a4_) {
