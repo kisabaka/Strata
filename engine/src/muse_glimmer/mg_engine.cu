@@ -339,6 +339,20 @@ void MgEngine::embed_raw(const int32_t* toks_dev, int n, float* out, cudaStream_
     mg_embed(tok_embd_, tok_embd_q8_, toks_dev, out, n, cfg_.n_embd, s);
 }
 
+bool MgEngine::prepare_draft_head(std::string& err) {
+    if (!head_is_nvfp4()) {
+        err = "the drafter's NVFP4 head needs an NVFP4 output matrix";
+        return false;
+    }
+    cudaSetDevice(device_);
+    return draft_bf_ != nullptr || dev_alloc(draft_bf_, (size_t)16 * cfg_.n_embd, owned_, err, "the drafter's head rows");
+}
+
+void MgEngine::draft_head(const float* x, int rows, float* logits, cudaStream_t s) {
+    mg_f32_to_bf16(x, draft_bf_, (long long)rows * cfg_.n_embd, s);
+    mg_nvfp4_rows_f32(head_.raw, nvfp4_scale_.at(head_.raw), draft_bf_, logits, rows, head_.N, head_.K, s);
+}
+
 const uint8_t* MgEngine::head_q8() {
     if (head_.qtype == NcQuantType::Q8_0) return head_.raw;
     if (head_.qtype != NcQuantType::NVFP4) return nullptr;

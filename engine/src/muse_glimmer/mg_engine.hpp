@@ -85,6 +85,13 @@ class MgEngine {
     /// head a Q8_0 copy made on the first call (for the drafter, which reads the head as Q8_0). Null otherwise,
     /// or when the copy does not fit.
     const uint8_t* head_q8();
+    /// An NVFP4 head for the drafter without a Q8_0 copy: prepare_draft_head() once (allocates a BF16 scratch of
+    /// 16 rows), then draft_head() writes logits [rows][n_vocab] (FP32, the matrix scale applied, no logit scale or
+    /// softcap) from FP32 rows x [rows][n_embd], rows <= 16, on stream s.
+    const void* head_raw() const { return head_.raw; }
+    bool head_is_nvfp4() const { return head_.qtype == strata::nemochonk::NcQuantType::NVFP4; }
+    bool prepare_draft_head(std::string& err);
+    void draft_head(const float* x, int rows, float* logits, cudaStream_t s);
     cudaStream_t stream() const { return stream_; }
 
     /// Per-stage timing: when on, eval() waits for the device after every stage and adds up the time per stage
@@ -175,6 +182,7 @@ class MgEngine {
     std::vector<float> logits_;
     std::unordered_map<const void*, float*> nvfp4_scale_;  ///< an NVFP4 matrix's per-row scales, by its weights
     uint8_t* head_q8_copy_ = nullptr;
+    __nv_bfloat16* draft_bf_ = nullptr;  ///< draft_head's BF16 rows
     int32_t* d_best_ = nullptr;     ///< [kLogitRows]
     std::vector<int32_t> best_;
     bool best_only_ = false;

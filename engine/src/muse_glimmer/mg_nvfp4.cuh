@@ -36,6 +36,9 @@ void mg_swiglu_interleaved(const float* c, __nv_bfloat16* h, int M, int N, cudaS
 /// The weights as BF16 [N][K] (exact), without the matrix scale.
 void mg_nvfp4_to_bf16(const uint8_t* W, __nv_bfloat16* out, int N, int K, cudaStream_t s);
 
+/// out[i] = BF16(x[i]) for i < n.
+void mg_f32_to_bf16(const float* x, __nv_bfloat16* out, long long n, cudaStream_t s);
+
 /// c[m][n] *= row_scale[n] for an [M][N] product.
 void mg_scale_cols(float* c, const float* row_scale, int M, int N, cudaStream_t s);
 

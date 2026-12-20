@@ -46,8 +46,11 @@ bool MgDrafter::load(MgEngine& eng, const std::string& pack, int max_drafts, boo
     Impl& s = *p_;
     s.eng = &eng;
     const MgConfig& c = eng.config();
-    if (eng.head_q8() == nullptr) {
-        err = "the drafter needs the output head as Q8_0 or NVFP4 (and room for a Q8_0 copy of an NVFP4 head)";
+    // an NVFP4 head is read by the NVFP4 product (STRATA_MG_DRAFT_HEAD_Q8=1: through a Q8_0 copy, as before)
+    const char* hq = std::getenv("STRATA_MG_DRAFT_HEAD_Q8");
+    const bool fp4_head = eng.head_is_nvfp4() && !(hq != nullptr && hq[0] == '1');
+    if (fp4_head ? !eng.prepare_draft_head(err) : eng.head_q8() == nullptr) {
+        if (!fp4_head) err = "the drafter needs the output head as Q8_0 or NVFP4 (and room for a Q8_0 copy of an NVFP4 head)";
         return false;
     }
     if (!s.d.load(pack, 0, err)) return false;
@@ -64,7 +67,13 @@ bool MgDrafter::load(MgEngine& eng, const std::string& pack, int max_drafts, boo
     if (!eng.set_taps(s.d.tap_layers(), err)) return false;
     MgEngine* e = &eng;
     auto embed = [e](const int32_t* toks_dev, int n, float* out, cudaStream_t cs) { e->embed_raw(toks_dev, n, out, cs); };
-    if (!s.d.bind_raw(embed, eng.head_q8(), kTypeQ8_0, c.n_vocab, {}, err)) return false;
+    if (fp4_head) {
+        // native_mmvq is never called on these bytes: the callback reads the head
+        if (!s.d.bind_raw(embed, eng.head_raw(), kTypeQ8_0, c.n_vocab, {}, err)) return false;
+        s.d.set_head_fn([e](const float* x, int rows, float* logits, cudaStream_t cs) { e->draft_head(x, rows, logits, cs); });
+    } else if (!s.d.bind_raw(embed, eng.head_q8(), kTypeQ8_0, c.n_vocab, {}, err)) {
+        return false;
+    }
     s.tree = tree;
     if (tree) {
         s.max_drafts = (int)strata::core::Dflash2Drafter::kDrafts;  // the tree is chosen from every position's candidates

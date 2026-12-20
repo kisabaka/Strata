@@ -369,6 +369,19 @@ void mg_nvfp4_to_bf16(const uint8_t* W, __nv_bfloat16* out, int N, int K, cudaSt
     k_nvfp4_to_bf16<<<(unsigned)((th + 255) / 256), 256, 0, s>>>(W, out, N, K);
 }
 
+namespace {
+__global__ void k_f32_to_bf16(const float* __restrict__ x, __nv_bfloat16* __restrict__ out, long long n) {
+    mg_pdl_wait();
+    mg_pdl_trigger();
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2bfloat16_rn(x[i]);
+}
+}  // namespace
+
+void mg_f32_to_bf16(const float* x, __nv_bfloat16* out, long long n, cudaStream_t s) {
+    mg_launch(k_f32_to_bf16, dim3((unsigned)((n + 255) / 256)), dim3(256), 0, s, x, out, n);
+}
+
 void mg_scale_cols(float* c, const float* row_scale, int M, int N, cudaStream_t s) {
     const long long total = (long long)M * N;
     k_scale_cols<<<(unsigned)((total + 255) / 256), 256, 0, s>>>(c, row_scale, total, N);
