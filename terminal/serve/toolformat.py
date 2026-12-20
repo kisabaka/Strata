@@ -36,6 +36,8 @@ def tool_format(source: str) -> str:
         return "ling32"
     if all(part in source for part in _NEMOCHONK):
         return "nemochonk"
+    if "<atem:function_calls>" in source and "<|start|>assistant to=" in source:
+        return "muse-glimmer"
     if _INKLING2 in source or "tool_declare<|content_xml|>" in source:
         return "inkling2"
     has_call = "<tool_call>" in source
