@@ -171,8 +171,6 @@ class MgEngine {
     std::vector<float> logits_;
     std::unordered_map<const void*, float*> nvfp4_scale_;  ///< an NVFP4 matrix's per-row scales, by its weights
     uint8_t* head_q8_copy_ = nullptr;
-    float* nvfp4_part_ = nullptr;          ///< split-K partial sums of the NVFP4 row kernel
-    size_t nvfp4_part_elems_ = 0;
     int32_t* d_best_ = nullptr;     ///< [kLogitRows]
     std::vector<int32_t> best_;
     bool best_only_ = false;

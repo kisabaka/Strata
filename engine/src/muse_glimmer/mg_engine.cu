@@ -127,7 +127,20 @@ bool MgEngine::load_linear(const NcGgufDir& g, const std::vector<std::string>& n
         if (!dev_alloc(d_rs, rs.size(), owned_, err, "NVFP4 scales")) return false;
         cudaMemcpy(d_rs, rs.data(), rs.size() * sizeof(float), cudaMemcpyHostToDevice);
         nvfp4_scale_[dev] = d_rs;
-        nvfp4_part_elems_ = std::max(nvfp4_part_elems_, mg_nvfp4_rows_scratch(rows, n_in));
+        // the few-row kernel reads the weights in fragment order
+        uint8_t* tmp = nullptr;
+        if (cudaMalloc(&tmp, total) != cudaSuccess) {
+            err = "out of device memory reordering " + names[0];
+            return false;
+        }
+        cudaMemcpy(tmp, dev, total, cudaMemcpyDeviceToDevice);
+        mg_nvfp4_to_fragment_order(tmp, dev, rows, n_in, nullptr);
+        const cudaError_t e = cudaDeviceSynchronize();
+        cudaFree(tmp);
+        if (e != cudaSuccess) {
+            err = "reordering " + names[0] + " failed: " + cudaGetErrorString(e);
+            return false;
+        }
     }
     w = NcLinearWeight{};
     w.qtype = qt;
@@ -247,7 +260,6 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
     if (!dev_alloc(act_scratch_, strata::nemochonk::nc_act_img_col_bytes(std::max(F, std::max(E, Q))) * 16, owned_, err,
                    "the activation scratch")) return false;
     if (!dev_alloc(d_best_, (size_t)kLogitRows, owned_, err, "work buffers")) return false;
-    if (nvfp4_part_elems_ > 0 && !dev_alloc(nvfp4_part_, nvfp4_part_elems_, owned_, err, "work buffers")) return false;
     // tree batches: the tables, a row's own key tiles, and the layers' caches as one table
     if (!dev_alloc(d_tree_, (size_t)(16 + 256 + 16), owned_, err, "tree tables")) return false;
     if (!dev_alloc(tree_k_, (size_t)16 * 32 * KD, owned_, err, "tree key tiles")) return false;
@@ -278,7 +290,7 @@ void MgEngine::linear(const __nv_bfloat16* a, const NcLinearWeight& w, float* c,
         const float* rs = nvfp4_scale_.at(w.raw);
         if (m <= kMgQ8RowsMax) {
             // decode and verify batches: the weights read once, converted to BF16 exactly on the way
-            mg_nvfp4_rows_f32(w.raw, rs, a, c, m, w.N, w.K, nvfp4_part_, stream_);
+            mg_nvfp4_rows_f32(w.raw, rs, a, c, m, w.N, w.K, stream_);
         } else {
             // prompt chunks: the matrix as BF16 (exact) into the scratch, cuBLAS, then the matrix scale
             mg_nvfp4_to_bf16(w.raw, lin_scratch_, w.N, w.K, stream_);

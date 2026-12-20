@@ -308,7 +308,7 @@ static int test_kernels() {
         bad += report("Q8_0 x 7..16 rows (int8)", worst, 2e-2);
     }
     {   // NVFP4 (GGUF type 40): random codes, scales UE4M3 0x28..0x47, per-row matrix scales in 3 parts
-        const int N = 192, K = 2048, nb = K / 64;
+        const int N = 48, K = 3584, nb = K / 64;
         std::vector<uint8_t> w((size_t)N * nb * 36);
         std::uniform_int_distribution<int> byte(0, 255), sc(0x28, 0x47);
         for (size_t b = 0; b < (size_t)N * nb; ++b) {
@@ -316,7 +316,7 @@ static int test_kernels() {
             for (int j = 4; j < 36; ++j) w[b * 36 + j] = (uint8_t)byte(g);
         }
         std::vector<float> rs((size_t)N);
-        for (int r = 0; r < N; ++r) rs[(size_t)r] = r < 64 ? 0.75f : (r < 128 ? 1.0f / 3.0f : 2.5f);
+        for (int r = 0; r < N; ++r) rs[(size_t)r] = r < 16 ? 0.75f : (r < 32 ? 1.0f / 3.0f : 2.5f);
         std::vector<float> wf((size_t)N * K);
         for (int r = 0; r < N; ++r)
             strata::nemochonk::nc_dq::dequant_row_f32(strata::nemochonk::NcQuantType::NVFP4, w.data() + (size_t)r * nb * 36,
@@ -325,14 +325,15 @@ static int test_kernels() {
         auto af = rnd((size_t)MM * K, g);
         std::vector<__nv_bfloat16> ab(af.size());
         for (size_t i = 0; i < af.size(); ++i) { ab[i] = __float2bfloat16(af[i]); af[i] = __bfloat162float(ab[i]); }
-        uint8_t* dw = d.up(w); float* drs = d.up(rs); __nv_bfloat16* da = d.up(ab);
+        uint8_t* dg = d.up(w); float* drs = d.up(rs); __nv_bfloat16* da = d.up(ab);
+        uint8_t* dw = d.make<uint8_t>(w.size());
+        mg_nvfp4_to_fragment_order(dg, dw, N, K, 0);
         float* c = d.make<float>((size_t)MM * N);
-        float* part = d.make<float>(mg_nvfp4_rows_scratch(N, K));
         double worst = 0.0;
         std::vector<float> row0;
         bool same = true;
         for (int M : {1, 3, 8, 9, 16}) {
-            mg_nvfp4_rows_f32(dw, drs, da, c, M, N, K, part, 0);
+            mg_nvfp4_rows_f32(dw, drs, da, c, M, N, K, 0);
             auto got = d.down(c, (size_t)M * N);
             std::vector<float> ref((size_t)M * N);
             for (int m = 0; m < M; ++m) for (int r = 0; r < N; ++r) {
