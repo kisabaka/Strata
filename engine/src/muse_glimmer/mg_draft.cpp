@@ -45,7 +45,7 @@ bool MgDrafter::load(MgEngine& eng, const std::string& pack, int max_drafts, boo
     s.eng = &eng;
     const MgConfig& c = eng.config();
     if (eng.head_q8() == nullptr) {
-        err = "the drafter needs a Q8_0 output head in the model file";
+        err = "the drafter needs the output head as Q8_0 or NVFP4 (and room for a Q8_0 copy of an NVFP4 head)";
         return false;
     }
     if (!s.d.load(pack, 0, err)) return false;

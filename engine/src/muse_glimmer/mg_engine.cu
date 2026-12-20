@@ -5,6 +5,7 @@
 #include "strata/kernels/dense_i8_tc.hpp"
 #endif
 #include "mg_kernels.cuh"
+#include "mg_nvfp4.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -102,6 +103,32 @@ bool MgEngine::load_linear(const NcGgufDir& g, const std::vector<std::string>& n
     }
     weight_bytes_ += total;
     if (qt != NcQuantType::Q8_0) all_q8_ = false;
+    if (qt == NcQuantType::NVFP4) {
+        if (!mg_nvfp4_rows_ok(rows, n_in)) {
+            err = names[0] + ": an NVFP4 matrix of " + std::to_string(rows) + " x " + std::to_string(n_in) +
+                  " is not a shape this engine takes";
+            return false;
+        }
+        // each matrix's scale (the GGUF `<name>.scale`, one float) for its rows of the joined matrix
+        std::vector<float> rs;
+        rs.reserve((size_t)rows);
+        for (size_t i = 0; i < names.size(); ++i) {
+            const std::string sn = names[i].substr(0, names[i].size() - std::strlen(".weight")) + ".scale";
+            const GgufTensorInfo* si = g.find(sn);
+            float v = 0.0f;
+            if (si == nullptr || si->qtype != NcQuantType::F32 || si->nbytes != sizeof(float) ||
+                !g.read_tensor(sn, &v, sizeof(float), err)) {
+                err = "missing or malformed " + sn + " (an NVFP4 matrix needs its scale)";
+                return false;
+            }
+            rs.insert(rs.end(), (size_t)n_outs[i], v);
+        }
+        float* d_rs = nullptr;
+        if (!dev_alloc(d_rs, rs.size(), owned_, err, "NVFP4 scales")) return false;
+        cudaMemcpy(d_rs, rs.data(), rs.size() * sizeof(float), cudaMemcpyHostToDevice);
+        nvfp4_scale_[dev] = d_rs;
+        nvfp4_part_elems_ = std::max(nvfp4_part_elems_, mg_nvfp4_rows_scratch(rows, n_in));
+    }
     w = NcLinearWeight{};
     w.qtype = qt;
     w.N = rows;
@@ -220,6 +247,7 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
     if (!dev_alloc(act_scratch_, strata::nemochonk::nc_act_img_col_bytes(std::max(F, std::max(E, Q))) * 16, owned_, err,
                    "the activation scratch")) return false;
     if (!dev_alloc(d_best_, (size_t)kLogitRows, owned_, err, "work buffers")) return false;
+    if (nvfp4_part_elems_ > 0 && !dev_alloc(nvfp4_part_, nvfp4_part_elems_, owned_, err, "work buffers")) return false;
     // tree batches: the tables, a row's own key tiles, and the layers' caches as one table
     if (!dev_alloc(d_tree_, (size_t)(16 + 256 + 16), owned_, err, "tree tables")) return false;
     if (!dev_alloc(tree_k_, (size_t)16 * 32 * KD, owned_, err, "tree key tiles")) return false;
@@ -246,6 +274,19 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
 }
 
 void MgEngine::linear(const __nv_bfloat16* a, const NcLinearWeight& w, float* c, int m) {
+    if (w.qtype == NcQuantType::NVFP4) {
+        const float* rs = nvfp4_scale_.at(w.raw);
+        if (m <= kMgQ8RowsMax) {
+            // decode and verify batches: the weights read once, converted to BF16 exactly on the way
+            mg_nvfp4_rows_f32(w.raw, rs, a, c, m, w.N, w.K, nvfp4_part_, stream_);
+        } else {
+            // prompt chunks: the matrix as BF16 (exact) into the scratch, cuBLAS, then the matrix scale
+            mg_nvfp4_to_bf16(w.raw, lin_scratch_, w.N, w.K, stream_);
+            strata::nemochonk::nc_bf16_linear_f32(cublas_, a, lin_scratch_, c, m, w.N, w.K, stream_, nullptr);
+            mg_scale_cols(c, rs, m, w.N, stream_);
+        }
+        return;
+    }
     if (m > kSmallRows && m <= kMgQ8RowsMax && w.qtype == NcQuantType::Q8_0) {
         // verify-sized batches: int8 rows, the weights are read once (the general path would dequantize the matrix)
         strata::nemochonk::nc_quant_bf16_to_act_img(a, act_scratch_, m, w.K, stream_);
@@ -273,8 +314,18 @@ void MgEngine::embed_raw(const int32_t* toks_dev, int n, float* out, cudaStream_
     mg_embed(tok_embd_, tok_embd_q8_, toks_dev, out, n, cfg_.n_embd, s);
 }
 
-const uint8_t* MgEngine::head_q8() const {
-    return head_.qtype == NcQuantType::Q8_0 ? head_.raw : nullptr;
+const uint8_t* MgEngine::head_q8() {
+    if (head_.qtype == NcQuantType::Q8_0) return head_.raw;
+    if (head_.qtype != NcQuantType::NVFP4) return nullptr;
+    if (head_q8_copy_ == nullptr) {
+        std::string err;
+        uint8_t* d = nullptr;
+        if (!dev_alloc(d, (size_t)head_.N * (size_t)(head_.K / 32) * 34, owned_, err, "the drafter's Q8_0 head")) return nullptr;
+        mg_nvfp4_to_q8_0(head_.raw, nvfp4_scale_.at(head_.raw), d, head_.N, head_.K, stream_);
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return nullptr;
+        head_q8_copy_ = d;
+    }
+    return head_q8_copy_;
 }
 
 // The same for rows that already are an activation image (at most kMgQ8RowsMax of them).

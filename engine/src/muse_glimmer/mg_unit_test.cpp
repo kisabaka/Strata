@@ -3,8 +3,11 @@
 //   sampler: top_p by selection keeps exactly the nucleus a full sort gives; greedy, top_k and min_p pick only
 //            the tokens they may.
 //   kernels: each device kernel against a plain host version on random data (needs a CUDA device; skipped
-//            with a note when there is none).
+//            with a note when there is none). NVFP4: the few-row product against the host's dequantized weights,
+//            a row's result bit for bit the same at every batch size, the BF16 dequantization exact.
 #include "mg_kernels.cuh"
+#include "mg_nvfp4.cuh"
+#include "nc_gguf.hpp"
 #include "mg_sampling.hpp"
 #include "nc_kernels.cuh"
 
@@ -303,6 +306,63 @@ static int test_kernels() {
         }
         // the activations are rounded to 8 bits per block of 32 before the product
         bad += report("Q8_0 x 7..16 rows (int8)", worst, 2e-2);
+    }
+    {   // NVFP4 (GGUF type 40): random codes, scales UE4M3 0x28..0x47, per-row matrix scales in 3 parts
+        const int N = 192, K = 2048, nb = K / 64;
+        std::vector<uint8_t> w((size_t)N * nb * 36);
+        std::uniform_int_distribution<int> byte(0, 255), sc(0x28, 0x47);
+        for (size_t b = 0; b < (size_t)N * nb; ++b) {
+            for (int s = 0; s < 4; ++s) w[b * 36 + s] = (uint8_t)sc(g);
+            for (int j = 4; j < 36; ++j) w[b * 36 + j] = (uint8_t)byte(g);
+        }
+        std::vector<float> rs((size_t)N);
+        for (int r = 0; r < N; ++r) rs[(size_t)r] = r < 64 ? 0.75f : (r < 128 ? 1.0f / 3.0f : 2.5f);
+        std::vector<float> wf((size_t)N * K);
+        for (int r = 0; r < N; ++r)
+            strata::nemochonk::nc_dq::dequant_row_f32(strata::nemochonk::NcQuantType::NVFP4, w.data() + (size_t)r * nb * 36,
+                                                      wf.data() + (size_t)r * K, K);
+        const int MM = 16;
+        auto af = rnd((size_t)MM * K, g);
+        std::vector<__nv_bfloat16> ab(af.size());
+        for (size_t i = 0; i < af.size(); ++i) { ab[i] = __float2bfloat16(af[i]); af[i] = __bfloat162float(ab[i]); }
+        uint8_t* dw = d.up(w); float* drs = d.up(rs); __nv_bfloat16* da = d.up(ab);
+        float* c = d.make<float>((size_t)MM * N);
+        float* part = d.make<float>(mg_nvfp4_rows_scratch(N, K));
+        double worst = 0.0;
+        std::vector<float> row0;
+        bool same = true;
+        for (int M : {1, 3, 8, 9, 16}) {
+            mg_nvfp4_rows_f32(dw, drs, da, c, M, N, K, part, 0);
+            auto got = d.down(c, (size_t)M * N);
+            std::vector<float> ref((size_t)M * N);
+            for (int m = 0; m < M; ++m) for (int r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (int i = 0; i < K; ++i) acc += (double)wf[(size_t)r * K + i] * af[(size_t)m * K + i];
+                ref[(size_t)m * N + r] = (float)(acc * rs[(size_t)r]);
+            }
+            worst = std::max(worst, rel_err(got, ref));
+            if (row0.empty()) row0.assign(got.begin(), got.begin() + N);
+            else same = same && std::memcmp(row0.data(), got.data(), (size_t)N * sizeof(float)) == 0;
+        }
+        // weights and activations exact in BF16, FP32 accumulation
+        bad += report("NVFP4 x 1..16 rows (BF16 MMA)", worst, 1e-5);
+        bad += report("NVFP4 rows the same at every M", same ? 0.0 : 1.0, 0.0);
+        __nv_bfloat16* wb = d.make<__nv_bfloat16>((size_t)N * K);
+        mg_nvfp4_to_bf16(dw, wb, N, K, 0);
+        auto hb = d.down(wb, (size_t)N * K);
+        std::vector<float> gotw(hb.size());
+        for (size_t i = 0; i < hb.size(); ++i) gotw[i] = __bfloat162float(hb[i]);
+        bad += report("NVFP4 -> BF16 (exact)", rel_err(gotw, wf), 0.0);
+        uint8_t* q8 = d.make<uint8_t>((size_t)N * (K / 32) * 34);
+        mg_nvfp4_to_q8_0(dw, drs, q8, N, K, 0);
+        auto hq = d.down(q8, (size_t)N * (K / 32) * 34);
+        std::vector<float> gq((size_t)N * K), wref((size_t)N * K);
+        for (int r = 0; r < N; ++r) {
+            strata::nemochonk::nc_dq::dequant_row_f32(strata::nemochonk::NcQuantType::Q8_0, hq.data() + (size_t)r * (K / 32) * 34,
+                                                      gq.data() + (size_t)r * K, K);
+            for (int i = 0; i < K; ++i) wref[(size_t)r * K + i] = wf[(size_t)r * K + i] * rs[(size_t)r];
+        }
+        bad += report("NVFP4 -> Q8_0 copy (scale included)", rel_err(gq, wref), 1e-2);
     }
     if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("  a device error occurred\n"); ++bad; }
     return bad;

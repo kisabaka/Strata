@@ -57,6 +57,7 @@ set(_mg_nc "${_mg_engine_root}/src/nemochonk")
 
 add_library(muse_glimmer_core STATIC
   mg_kernels.cu
+  mg_nvfp4.cu
   mg_engine.cu
   ${_mg_nc}/nc_kernels.cu
   ${_mg_nc}/nc_kquant_kernels.cu

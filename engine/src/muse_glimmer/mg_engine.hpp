@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::muse_glimmer {
@@ -80,8 +81,10 @@ class MgEngine {
     int n_taps() const { return (int)tap_layers_.size(); }
     /// The raw rows of the token embedding (no norm) for `n` token ids on the device -> out [n][n_embd].
     void embed_raw(const int32_t* toks_dev, int n, float* out, cudaStream_t s) const;
-    /// The output head as stored: Q8_0 blocks, n_vocab rows of n_embd (null when the file stores it otherwise).
-    const uint8_t* head_q8() const;
+    /// The output head as Q8_0 blocks, n_vocab rows of n_embd: the file's own when it stores Q8_0; for an NVFP4
+    /// head a Q8_0 copy made on the first call (for the drafter, which reads the head as Q8_0). Null otherwise,
+    /// or when the copy does not fit.
+    const uint8_t* head_q8();
     cudaStream_t stream() const { return stream_; }
 
     /// Per-stage timing: when on, eval() waits for the device after every stage and adds up the time per stage
@@ -166,6 +169,10 @@ class MgEngine {
     std::vector<int> tap_of_layer_; ///< per layer: its slot in a taps row, or -1
     float* d_logits_ = nullptr;     ///< [kLogitRows][n_vocab]
     std::vector<float> logits_;
+    std::unordered_map<const void*, float*> nvfp4_scale_;  ///< an NVFP4 matrix's per-row scales, by its weights
+    uint8_t* head_q8_copy_ = nullptr;
+    float* nvfp4_part_ = nullptr;          ///< split-K partial sums of the NVFP4 row kernel
+    size_t nvfp4_part_elems_ = 0;
     int32_t* d_best_ = nullptr;     ///< [kLogitRows]
     std::vector<int32_t> best_;
     bool best_only_ = false;

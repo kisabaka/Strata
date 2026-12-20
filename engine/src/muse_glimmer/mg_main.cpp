@@ -38,6 +38,9 @@ int usage() {
         "  --tokens 1,2,3          token ids to run\n"
         "  --tokens-file <file>    token ids as raw little-endian int32\n"
         "  --dump-logits <file>    write the last row's logits as raw float32\n"
+        "  --score REQ OUT         score token streams for a quality reference: REQ and OUT in the format of\n"
+        "                          Basalt's quality-suite projection (rows teacher-forced 16 at a time, through\n"
+        "                          the decode path)\n"
         "  --all-logits            ask for logits of every row (the dump still holds the last one)\n"
         "  --split N               feed the first N tokens as one batch, the rest one at a time (default: all at once)\n"
         "  --serve                 serve the line protocol on stdin / stdout (Strata's server starts this)\n"
@@ -77,7 +80,7 @@ int argmax(const std::vector<float>& v) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model, tokens_arg, tokens_file, dump_logits, draft_pack, gen_out;
+    std::string model, tokens_arg, tokens_file, dump_logits, draft_pack, gen_out, score_req, score_out;
     int gen = 0, draft_max = 7;
     bool draft_tree = false;
     bool info = false, bench = false, all_logits = false, serve = false, profile = false, ref_attn = false;
@@ -99,6 +102,7 @@ int main(int argc, char** argv) {
         else if (a == "--tokens") ok = next(tokens_arg);
         else if (a == "--tokens-file") ok = next(tokens_file);
         else if (a == "--dump-logits") ok = next(dump_logits);
+        else if (a == "--score") ok = next(score_req) && next(score_out);
         else if (a == "--split") ok = nexti(split);
         else if (a == "--gen") ok = nexti(gen);
         else if (a == "--gen-out") ok = next(gen_out);
@@ -141,6 +145,84 @@ int main(int argc, char** argv) {
         std::printf("logit scale      %g   softcap %g\n", c.logit_scale, c.softcap);
         std::printf("weights on GPU   %.2f GB   loaded in %.1f s\n", eng.weight_bytes() / 1e9, now_s() - t_load);
         std::printf("KV caches        %.2f GB for %d positions\n", eng.kv_bytes() / 1e9, eng.n_ctx());
+        return 0;
+    }
+
+    if (!score_req.empty()) {
+        // Request: int32 n_seq, then per sequence int32 n, n token ids, int32 n_rows, per row int32 pos, int32 k,
+        // k ids. Output per row: float log p of each id over the full vocabulary, float leftover (1 - their
+        // probabilities), int32 argmax. Row pos is the distribution after tokens 0 .. pos.
+        std::ifstream f(score_req, std::ios::binary);
+        std::FILE* o = std::fopen(score_out.c_str(), "wb");
+        if (!f || o == nullptr) { std::fprintf(stderr, "strata-muse-glimmer: cannot open %s or %s\n", score_req.c_str(), score_out.c_str()); return 1; }
+        auto rd = [&](void* p, size_t n) { f.read(static_cast<char*>(p), (std::streamsize)n); return (bool)f; };
+        int32_t ns = 0;
+        rd(&ns, 4);
+        const int V = c.n_vocab, B = 16;
+        size_t rows_done = 0, skipped = 0;
+        const double t0 = now_s();
+        for (int32_t si = 0; si < ns; ++si) {
+            int32_t n = 0, nr = 0;
+            rd(&n, 4);
+            std::vector<int32_t> st((size_t)n);
+            rd(st.data(), 4 * (size_t)n);
+            rd(&nr, 4);
+            std::vector<int32_t> pos((size_t)nr);
+            std::vector<std::vector<int32_t>> ids((size_t)nr);
+            for (int32_t r = 0; r < nr; ++r) {
+                int32_t k = 0;
+                rd(&pos[(size_t)r], 4);
+                rd(&k, 4);
+                ids[(size_t)r].resize((size_t)k);
+                rd(ids[(size_t)r].data(), 4 * (size_t)k);
+            }
+            if (!f) { std::fprintf(stderr, "strata-muse-glimmer: short read in %s\n", score_req.c_str()); return 1; }
+            if (n > eng.n_ctx()) {  // too long for --ctx: the rows still get written, as unscored
+                skipped += (size_t)nr;
+            }
+            eng.truncate(0);
+            size_t ri = 0;
+            std::vector<double> lp((size_t)V);
+            for (int p0 = 0; p0 < n && n <= eng.n_ctx(); p0 += B) {
+                const int len = std::min(B, n - p0);
+                const bool want = ri < pos.size() && pos[ri] < p0 + len;
+                if (!eng.eval(st.data() + p0, len, want ? len : 0, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
+                while (ri < pos.size() && pos[ri] < p0 + len) {
+                    const float* lg = eng.logits().data() + (size_t)(pos[ri] - p0) * V;
+                    int am = 0;
+                    float mx = lg[0];
+                    for (int i = 1; i < V; ++i) if (lg[i] > mx) { mx = lg[i]; am = i; }
+                    double se = 0.0;
+                    for (int i = 0; i < V; ++i) se += std::exp((double)lg[i] - mx);
+                    const double lse = mx + std::log(se);
+                    double sp = 0.0;
+                    std::vector<float> out(ids[ri].size());
+                    for (size_t k = 0; k < ids[ri].size(); ++k) {
+                        const double l = (double)lg[ids[ri][k]] - lse;
+                        out[k] = (float)l;
+                        sp += std::exp(l);
+                    }
+                    const float lo = (float)std::max(0.0, 1.0 - sp);
+                    std::fwrite(out.data(), 4, out.size(), o);
+                    std::fwrite(&lo, 4, 1, o);
+                    std::fwrite(&am, 4, 1, o);
+                    ++ri;
+                    ++rows_done;
+                }
+            }
+            for (; ri < pos.size(); ++ri) {  // unscored rows keep the file's layout: log p 0, leftover 0, argmax -1
+                std::vector<float> out(ids[ri].size(), 0.0f);
+                const float lo = 0.0f;
+                const int32_t am = -1;
+                std::fwrite(out.data(), 4, out.size(), o);
+                std::fwrite(&lo, 4, 1, o);
+                std::fwrite(&am, 4, 1, o);
+            }
+            if ((si + 1) % 5 == 0 || si + 1 == ns)
+                std::fprintf(stderr, "score: %d / %d sequences, %zu rows, %.0f s\n", si + 1, ns, rows_done, now_s() - t0);
+        }
+        std::fclose(o);
+        if (skipped > 0) std::fprintf(stderr, "score: %zu rows in sequences longer than --ctx were not scored\n", skipped);
         return 0;
     }
 
