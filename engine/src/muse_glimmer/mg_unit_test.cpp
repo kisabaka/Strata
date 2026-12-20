@@ -219,6 +219,50 @@ static int test_kernels() {
         }
     }
 
+    {   // tensor-core attention on a prompt batch (M > kMgAdaptiveRows): 16 query heads per key/value head, D 128
+        const int H = 32, HKV = 2, D = 128, M = 37;
+        for (int window : {0, 70}) {
+            const int cap = window > 0 ? 112 : 128;
+            const int64_t pos0 = window > 0 ? 120 : 50;  // the windowed ring has wrapped
+            const int64_t last = pos0 + M - 1;
+            const float scale = 1.0f / std::sqrt((float)D);
+            auto kall = rnd((size_t)(last + 1) * HKV * D, g), vall = rnd((size_t)(last + 1) * HKV * D, g), q = rnd((size_t)M * H * D, g);
+            for (auto& v : kall) v = half_round(v);
+            for (auto& v : vall) v = half_round(v);
+            for (auto& v : q) v = half_round(v);
+            std::vector<__half> kr((size_t)cap * HKV * D), vr((size_t)cap * HKV * D), qh(q.size());
+            for (int64_t p = 0; p <= last; ++p) for (int i = 0; i < HKV * D; ++i) {
+                kr[(size_t)(p % cap) * HKV * D + i] = __float2half(kall[(size_t)p * HKV * D + i]);
+                vr[(size_t)(p % cap) * HKV * D + i] = __float2half(vall[(size_t)p * HKV * D + i]);
+            }
+            for (size_t i = 0; i < q.size(); ++i) qh[i] = __float2half(q[i]);
+            std::vector<float> ref((size_t)M * H * D);
+            for (int m = 0; m < M; ++m) for (int h = 0; h < H; ++h) {
+                const int kvh = h / (H / HKV);
+                const int64_t p = pos0 + m, j0 = window > 0 ? std::max<int64_t>(0, p - window + 1) : 0;
+                std::vector<double> sc;
+                for (int64_t j = j0; j <= p; ++j) {
+                    double a = 0.0;
+                    for (int i = 0; i < D; ++i) a += (double)q[((size_t)m * H + h) * D + i] * kall[((size_t)j * HKV + kvh) * D + i];
+                    sc.push_back(a * scale);
+                }
+                double mx = *std::max_element(sc.begin(), sc.end()), sum = 0.0;
+                for (auto& a : sc) { a = std::exp(a - mx); sum += a; }
+                for (int i = 0; i < D; ++i) {
+                    double o = 0.0;
+                    for (size_t t = 0; t < sc.size(); ++t) o += sc[t] / sum * vall[((size_t)(j0 + (int64_t)t) * HKV + kvh) * D + i];
+                    ref[((size_t)m * H + h) * D + i] = (float)o;
+                }
+            }
+            __half* dq = d.up(qh); __half* dk = d.up(kr); __half* dv = d.up(vr);
+            float* out = d.make<float>((size_t)M * H * D);
+            float* part = d.make<float>(mg_attention_tc_scratch(M, HKV, D));
+            mg_attention_tc(dq, dk, dv, cap, out, part, M, H, HKV, D, pos0, window, scale, 0);
+            bad += report(window > 0 ? "prompt attention, tensor cores (window 70, wrapped ring)" : "prompt attention, tensor cores (global)",
+                          rel_err(d.down(out, (size_t)M * H * D), ref), 5e-3);
+        }
+    }
+
     {   // gate, SwiGLU, logit finish, half store, Q8_0 embedding
         const size_t n = 4099;
         auto a = rnd(n, g, 2.0f), b = rnd(n, g, 2.0f);

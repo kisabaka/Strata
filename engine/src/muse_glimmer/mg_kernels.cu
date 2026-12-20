@@ -7,6 +7,7 @@
 #include <mma.h>
 
 #include <cmath>
+#include <cstdlib>
 
 namespace strata::muse_glimmer {
 
@@ -496,6 +497,192 @@ __global__ void __launch_bounds__(128) k_attn_tc(const __half* __restrict__ q, c
     }
 }
 
+// ---- prompt attention -----------------------------------------------------------------------------------------
+// A prompt chunk's attention, FlashAttention-2 style: one block takes kApWarps consecutive positions of one key/value
+// head, one warp a position's 16 query heads (the m16 rows of the products). Each tile of kApKeys keys and values is
+// staged once in shared memory with cp.async (two stages, 16-byte pieces xor-swizzled by key so the ldmatrix reads of
+// 8 keys hit 8 different bank groups) and read by every warp of the block. Scores stay in registers: their m16n8
+// accumulators become the probabilities' A fragments. The softmax is online, base 2, in FP32; probabilities are
+// rounded to FP16 for the value product and summed as rounded. Writes k_attn_tc's split format with one split.
+namespace {
+constexpr int kApWarps = 8;
+constexpr int kApKeys = 64;
+constexpr int kApTile = kApKeys * 128 * 2;  // bytes of one key or value tile (head size 128)
+constexpr size_t kApSmem = 4 * (size_t)kApTile;  // two stages of keys and values
+
+__device__ __forceinline__ void ap_cp16(uint32_t dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(src));
+}
+__device__ __forceinline__ uint32_t ap_off(int r, int c) { return (uint32_t)(r * 256 + ((c ^ (r & 7)) << 4)); }
+__device__ __forceinline__ void ap_ldsm4(uint32_t (&r)[4], uint32_t a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void ap_ldsm4t(uint32_t (&r)[4], uint32_t a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void ap_mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t ap_h2(float a, float b, float& sum) {
+    const __half2 h = __floats2half2_rn(a, b);
+    const float2 f = __half22float2(h);
+    sum += f.x + f.y;
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+}  // namespace
+
+__global__ void __launch_bounds__(32 * kApWarps, 1) k_attn_prompt(const __half* __restrict__ q, const __half* __restrict__ kc,
+                                                                 const __half* __restrict__ vc, float* __restrict__ part,
+                                                                 int M, int H, int HKV, long long pos0, int window,
+                                                                 int cap, float scale_log2) {
+    constexpr int D = 128, PS = 16 * D + 32;
+    extern __shared__ __align__(128) unsigned char ap_sm[];
+    mg_pdl_wait();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int gr = lane >> 2, tq = lane & 3;
+    const int nblk = (M + kApWarps - 1) / kApWarps;
+    const int m0 = (nblk - 1 - (int)blockIdx.x) * kApWarps;  // the last positions (the most keys) first
+    const int g = blockIdx.y;
+    const int mlast = min(M, m0 + kApWarps) - 1;
+    const int m = m0 + warp;
+    const bool active = m < M;
+    const long long p = pos0 + (active ? m : mlast);
+    const long long j0 = window > 0 ? (p - window + 1 > 0 ? p - window + 1 : 0) : 0;
+    const long long plo = pos0 + m0, phi = pos0 + mlast;
+    const long long jlo = window > 0 ? (plo - window + 1 > 0 ? plo - window + 1 : 0) : 0;
+    const long long ta = jlo / kApKeys, tb = phi / kApKeys + 1;
+    const uint32_t sm0 = (uint32_t)__cvta_generic_to_shared(ap_sm);
+
+    const auto load = [&](long long t, int st) {
+        const uint32_t kb = sm0 + (uint32_t)(st * 2 * kApTile), vb = kb + kApTile;
+        #pragma unroll
+        for (int i = 0; i < kApKeys * 16 / (32 * kApWarps); ++i) {
+            const int idx = threadIdx.x + i * 32 * kApWarps, r = idx >> 4, c = idx & 15;
+            const size_t src = ((size_t)((t * kApKeys + r) % cap) * HKV + g) * D + c * 8;
+            ap_cp16(kb + ap_off(r, c), kc + src);
+            ap_cp16(vb + ap_off(r, c), vc + src);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    load(ta, 0);
+
+    uint32_t qa[8][4];
+    {
+        const __half* qp = q + ((size_t)(active ? m : mlast) * H + (size_t)g * 16) * D;
+        #pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const int c = kk * 16 + 2 * tq;
+            qa[kk][0] = *reinterpret_cast<const uint32_t*>(qp + (size_t)gr * D + c);
+            qa[kk][1] = *reinterpret_cast<const uint32_t*>(qp + (size_t)(gr + 8) * D + c);
+            qa[kk][2] = *reinterpret_cast<const uint32_t*>(qp + (size_t)gr * D + c + 8);
+            qa[kk][3] = *reinterpret_cast<const uint32_t*>(qp + (size_t)(gr + 8) * D + c + 8);
+        }
+    }
+    float o[16][4];
+    #pragma unroll
+    for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    float mr0 = kMgNegBig, mr1 = kMgNegBig, l0 = 0.0f, l1 = 0.0f;
+
+    for (long long t = ta; t < tb; ++t) {
+        const int st = (int)((t - ta) & 1);
+        if (t + 1 < tb) {
+            load(t + 1, st ^ 1);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+        const long long k0 = t * kApKeys;
+        if (active && k0 + kApKeys - 1 >= j0 && k0 <= p) {
+            const uint32_t kb = sm0 + (uint32_t)(st * 2 * kApTile), vb = kb + kApTile;
+            float s[8][4];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
+                #pragma unroll
+                for (int kp = 0; kp < 4; ++kp) {
+                    uint32_t b[4];
+                    ap_ldsm4(b, kb + ap_off(j * 8 + (lane & 7), kp * 4 + (lane >> 3)));
+                    ap_mma(s[j], qa[2 * kp], b[0], b[1]);
+                    ap_mma(s[j], qa[2 * kp + 1], b[2], b[3]);
+                }
+            }
+            float tx0 = kMgNegBig, tx1 = kMgNegBig;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                #pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const long long pos = k0 + j * 8 + 2 * tq + e;
+                    const bool ok = pos >= j0 && pos <= p;
+                    s[j][e] = ok ? s[j][e] * scale_log2 : kMgNegBig;
+                    s[j][2 + e] = ok ? s[j][2 + e] * scale_log2 : kMgNegBig;
+                    tx0 = fmaxf(tx0, s[j][e]);
+                    tx1 = fmaxf(tx1, s[j][2 + e]);
+                }
+            }
+            tx0 = fmaxf(tx0, __shfl_xor_sync(0xffffffffu, tx0, 1));
+            tx0 = fmaxf(tx0, __shfl_xor_sync(0xffffffffu, tx0, 2));
+            tx1 = fmaxf(tx1, __shfl_xor_sync(0xffffffffu, tx1, 1));
+            tx1 = fmaxf(tx1, __shfl_xor_sync(0xffffffffu, tx1, 2));
+            const float mn0 = fmaxf(mr0, tx0), mn1 = fmaxf(mr1, tx1);
+            const float al0 = exp2f(mr0 - mn0), al1 = exp2f(mr1 - mn1);
+            mr0 = mn0;
+            mr1 = mn1;
+            float sum0 = 0.0f, sum1 = 0.0f;
+            uint32_t pa[4][4];
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                pa[kk][0] = ap_h2(exp2f(s[2 * kk][0] - mn0), exp2f(s[2 * kk][1] - mn0), sum0);
+                pa[kk][1] = ap_h2(exp2f(s[2 * kk][2] - mn1), exp2f(s[2 * kk][3] - mn1), sum1);
+                pa[kk][2] = ap_h2(exp2f(s[2 * kk + 1][0] - mn0), exp2f(s[2 * kk + 1][1] - mn0), sum0);
+                pa[kk][3] = ap_h2(exp2f(s[2 * kk + 1][2] - mn1), exp2f(s[2 * kk + 1][3] - mn1), sum1);
+            }
+            l0 = l0 * al0 + sum0;
+            l1 = l1 * al1 + sum1;
+            #pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                o[n][0] *= al0;
+                o[n][1] *= al0;
+                o[n][2] *= al1;
+                o[n][3] *= al1;
+            }
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                #pragma unroll
+                for (int n = 0; n < 16; n += 2) {
+                    uint32_t b[4];
+                    ap_ldsm4t(b, vb + ap_off(kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, n + (lane >> 4)));
+                    ap_mma(o[n], pa[kk], b[0], b[1]);
+                    ap_mma(o[n + 1], pa[kk], b[2], b[3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (!active) return;
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    float* out = part + ((size_t)m * HKV + g) * PS;
+    #pragma unroll
+    for (int n = 0; n < 16; ++n) {
+        *reinterpret_cast<float2*>(out + (size_t)gr * D + n * 8 + 2 * tq) = make_float2(o[n][0], o[n][1]);
+        *reinterpret_cast<float2*>(out + (size_t)(gr + 8) * D + n * 8 + 2 * tq) = make_float2(o[n][2], o[n][3]);
+    }
+    if (tq == 0) {
+        constexpr float kLn2 = 0.69314718055994531f;
+        out[16 * D + gr] = mr0 * kLn2;
+        out[16 * D + gr + 8] = mr1 * kLn2;
+        out[16 * D + 16 + gr] = l0;
+        out[16 * D + 16 + gr + 8] = l1;
+    }
+}
+
 // One block of 1024 threads per row: the index of the largest value, the lowest index among equals.
 __global__ void __launch_bounds__(1024) k_argmax_rows(const float* __restrict__ x, int N, int32_t* __restrict__ out) {
     mg_pdl_wait();
@@ -808,10 +995,23 @@ void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int ca
         const long long j0 = window > 0 ? (p - window + 1 > 0 ? p - window + 1 : 0) : 0;
         splits = mg_row_splits((p >> 4) - (j0 >> 4) + 1);
     }
+    const char* ap_env = std::getenv("STRATA_MG_ATTN_PROMPT");
+    static const bool ap_on = !(ap_env != nullptr && ap_env[0] == '0');
+    if (ap_on && !adaptive && tree == nullptr && D == 128 && H == HKV * 16) {
+        static bool ap_attr = false;
+        if (!ap_attr) {
+            cudaFuncSetAttribute(k_attn_prompt, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kApSmem);
+            ap_attr = true;
+        }
+        constexpr float kLog2e = 1.4426950408889634f;
+        mg_launch(k_attn_prompt, dim3((unsigned)((M + kApWarps - 1) / kApWarps), (unsigned)HKV), dim3(32 * kApWarps), kApSmem, s,
+                  q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, scale * kLog2e);
+    } else {
     const long long items = (long long)M * HKV * splits;
     const unsigned blocks = (unsigned)((items + 3) / 4);
     if (D == 128) mg_launch(k_attn_tc<8>, dim3(blocks), dim3(128), 0, s, q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale, depth, pk, pv, tile_base);
     else mg_launch(k_attn_tc<2>, dim3(blocks), dim3(128), 0, s, q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale, depth, pk, pv, tile_base);
+    }
     mg_launch(k_attn_tc_merge, dim3(M * H), dim3(D), 0, s, part, out, H, HKV, D, splits, gate, gate_stride, out_bf16, act,
                                         act_cs(H * D), act_dsz(H * D));
 }
