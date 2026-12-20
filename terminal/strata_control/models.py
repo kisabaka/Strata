@@ -173,6 +173,8 @@ def context_flags(arch) -> tuple[str, ...]:
         return ("--ctx",)
     if arch == "nemochonk":
         return ("--ctx", "--max-context")          # both engines write --ctx (ncx for our packs, the PR #10138 engine for GGUF); --max-context is what an earlier build of this lane wrote
+    if arch == "muse-glimmer":
+        return ("--ctx",)
     if arch == "qwen4exp_q4_lite":
         return ("--max-ctx", "--max-context", "--ctx")
     return ("--max-context",)
@@ -840,6 +842,8 @@ DRAFT_LAYER = re.compile(r"mtp[-_][a-z0-9_.-]*\.gguf")
 INKLING_AUX_GGUF = re.compile(r"(?:dspark|imatrix)[a-z0-9_.-]*\.gguf")
 #: Qwen4-35B-A3B's PLE (per-layer embeddings) tables (Qwen4-35B-A3B-PLE-Q4.gguf / -Q8_0.gguf) are companions of a .strata build, never a model of their own
 PLE_TABLE = re.compile(r"qwen4-35b-a3b-ple-[a-z0-9_.-]*\.gguf")
+#: llama.cpp's DFlash drafter beside a GGUF (Unsloth's Muse-Glimmer repository: dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf) is a companion, never a model of its own
+DFLASH_GGUF = re.compile(r"dflash[-_][a-z0-9_.-]*\.gguf")
 
 
 def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
@@ -863,7 +867,7 @@ def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
                 if low.startswith("mmproj"):
                     readers.append(entry.name)
                     continue
-                if DRAFT_LAYER.fullmatch(low) or INKLING_AUX_GGUF.fullmatch(low) or PLE_TABLE.fullmatch(low):
+                if DRAFT_LAYER.fullmatch(low) or INKLING_AUX_GGUF.fullmatch(low) or PLE_TABLE.fullmatch(low) or DFLASH_GGUF.fullmatch(low):
                     continue                          # Strata's own draft layer (mtp-q2_0.gguf) or Inkling dspark/imatrix is not a second model (#4693)
                 if len(shards) >= MAX_LISTED:
                     cut = True
@@ -895,7 +899,8 @@ def _folders_with_models(root: Path) -> list[Path]:
         except OSError:
             continue
         if any((e.name.lower().endswith(".gguf") and not e.name.lower().startswith("mmproj")
-                and not DRAFT_LAYER.fullmatch(e.name.lower()) and not INKLING_AUX_GGUF.fullmatch(e.name.lower()) and not PLE_TABLE.fullmatch(e.name.lower()))
+                and not DRAFT_LAYER.fullmatch(e.name.lower()) and not INKLING_AUX_GGUF.fullmatch(e.name.lower()) and not PLE_TABLE.fullmatch(e.name.lower())
+                and not DFLASH_GGUF.fullmatch(e.name.lower()))
                or (e.name.lower().endswith(".strata") and "vision" not in e.name.lower() and "engram" not in e.name.lower())
                for e in entries):
             found.append(folder)
@@ -1045,7 +1050,7 @@ def plan_import(raw_path: str) -> dict:
         if PLE_TABLE.fullmatch(path.name.lower()):
             raise ProfileError("this is the per-layer embeddings (PLE) table of a Qwen4-35B-A3B build, not a model. Choose the model's own "
                                ".strata or .gguf file; Strata finds the table next to it", 5)
-        if INKLING_AUX_GGUF.fullmatch(path.name.lower()) or DRAFT_LAYER.fullmatch(path.name.lower()):
+        if INKLING_AUX_GGUF.fullmatch(path.name.lower()) or DRAFT_LAYER.fullmatch(path.name.lower()) or DFLASH_GGUF.fullmatch(path.name.lower()):
             raise ProfileError("this is a drafter or calibration file, not a model. Choose the model's own "
                                ".gguf file; Strata finds helper files next to it", 5)
         match = SHARD.fullmatch(path.name)
@@ -1108,7 +1113,7 @@ def plan_import(raw_path: str) -> dict:
             observed_experts.update(inspected["expert_tensor_types"])
             observed_tensor_count += inspected["tensor_count_scanned"]
             observed_payload += int(inspected.get("payload_bytes_required") or 0)
-            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", "nemochonk", *INKLING_ARCHS):
+            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", "nemochonk", "muse-glimmer", *INKLING_ARCHS):
                 issues.append(f"{item.name}: unsupported_architecture")
     q36_candidate = None
     inkling_candidate = None
@@ -1120,7 +1125,7 @@ def plan_import(raw_path: str) -> dict:
             q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
         elif arch in INKLING_ARCHS and not issues:
             inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
-        elif arch not in ("qwen4exp", "hy_v4_flash", "nemochonk"):
+        elif arch not in ("qwen4exp", "hy_v4_flash", "nemochonk", "muse-glimmer"):
             issues.append("unsupported_or_missing_architecture")
         if arch in INKLING_ARCHS:
             if metadata["tokenizer_model"] not in ("gpt2", "bpe", "tiktoken", None) or (
@@ -1140,6 +1145,8 @@ def plan_import(raw_path: str) -> dict:
         for n in sorted(ignored_auxiliary)[:8]:
             projectors.append({"name": n, "status": "ok", "pinned": False,
                                "plain": f"{n} is a picture reader next to Inkling-2-Mini; pictures will work."})
+    elif metadata is not None and metadata["architecture"] == "muse-glimmer":
+        projectors = []                                  # the Muse-Glimmer engine reads no pictures: llama.cpp's mmproj beside it is not used
     else:
         projectors = [_assess_projector(model_dir / n) for n in sorted(ignored_auxiliary)[:8]]
     messages = list(notes)
@@ -1161,6 +1168,14 @@ def plan_import(raw_path: str) -> dict:
                      "expected_expert_types": sorted(observed_experts)}
         if not issues:
             messages.append(f'NemoChonk GGUF runs from the terminal in this release: strata launch --family nemochonk --model-path "{shards[0]}"')
+    if metadata is not None and metadata["architecture"] == "muse-glimmer":
+        # Muse-Glimmer 1.5 30B (a dense model: no expert tensors): the person's own GGUF (Unsloth's NVFP4, Q8_0 ...), read as it is by strata-muse-glimmer, from the terminal.  The size name
+        # is the quantization word of the file (strata_control/muse_glimmer_family.py size_word).
+        from strata_control import muse_glimmer_family
+        candidate = {"family": muse_glimmer_family.FAMILY, "model": muse_glimmer_family.size_word(shards[0]) or "GGUF", "basis": "muse_glimmer_gguf", "launch_only": True,
+                     "expected_expert_types": []}
+        if not issues:
+            messages.append(f'Muse-Glimmer GGUF runs from the terminal in this release: strata launch --family muse-glimmer --model-path "{shards[0]}"')
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
@@ -1196,13 +1211,13 @@ def plan_import(raw_path: str) -> dict:
         candidate = None                                  # nothing is chosen for the person
     if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
-    elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "nemochonk_gguf"):
+    elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "nemochonk_gguf", "muse_glimmer_gguf"):
         expected = set(candidate["expected_expert_types"])
         if not observed_experts or observed_experts - expected:
             issues.append("missing_or_unexpected_expert_quantization")
     if candidate is not None:
         basis = candidate.get("basis")
-        official = basis in ("known_shard_names_only", "header_size_and_tensors", "published_file_name") or \
+        official = basis in ("known_shard_names_only", "header_size_and_tensors", "published_file_name", "muse_glimmer_gguf") or \
             (basis == "inkling2_gguf" and len(shards) == 1 and _official_inkling_gguf(shards[0].name, total_bytes))
         stem = SHARD.sub(lambda m: m.group(1) + ".gguf", shards[0].name)
         _custom_candidate_info(candidate, official=official, kind="gguf",
