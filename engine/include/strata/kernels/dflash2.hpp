@@ -194,10 +194,13 @@ void df2_iota_pos_strided(int32_t* pos, int32_t* slot_ids, int32_t pos0, int str
 
 /// R9700 Tree16 Bayes-optimal DFlash2 tree selector (T <= 16, rows in [1, 14]).
 /// Provably maximizes E[C] = 1 + sum_{u=1..N-1} reach(u) over 1-block (wide) or 2-block chained (deep+forked) DFlash2 candidates.
+/// A candidate's edge score is u_scale * unary + c_scale * (selector dot); an expanded node offers its best max_push
+/// candidates (1..16) to the frontier.
 void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
                        const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,
                        const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
                        int32_t* out_depth, uint32_t* out_anc, float* out_reach,
-                       void* stream, bool q4_cb = false, const float* log_z_tail = nullptr);
+                       void* stream, bool q4_cb = false, const float* log_z_tail = nullptr,
+                       float u_scale = 1.0f, float c_scale = 0.75f, int max_push = 4);
 
 }  // namespace strata::kernels

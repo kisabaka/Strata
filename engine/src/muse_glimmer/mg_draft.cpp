@@ -10,6 +10,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #endif
 
@@ -66,7 +68,14 @@ bool MgDrafter::load(MgEngine& eng, const std::string& pack, int max_drafts, boo
     s.tree = tree;
     if (tree) {
         s.max_drafts = (int)strata::core::Dflash2Drafter::kDrafts;  // the tree is chosen from every position's candidates
-        s.d.set_tree16_mode(true);
+        // Edge scores as Meta's release scores candidates (Basalt's reading): log-probability and selector dot each
+        // times 0.6 (a temperature of 1 / 0.6: the selector's stated chances run high), every candidate of an
+        // expanded node offered, no tail term. STRATA_MG_TREE=u,c,push,sink overrides (sink 0 / 1).
+        float us = 0.6f, cs = 0.6f;
+        int push = 16, sink = 0;
+        if (const char* e = std::getenv("STRATA_MG_TREE")) std::sscanf(e, "%f,%f,%d,%d", &us, &cs, &push, &sink);
+        s.d.set_tree16_mode(true, sink != 0);
+        s.d.set_tree16_scoring(us, cs, push);
     }
     s.d.set_max_drafts(s.max_drafts);
     return s.d.prepare(eng.taps(), err);

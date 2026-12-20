@@ -198,6 +198,13 @@ public:
     /// R9700 Phase-2: enable zero-retrain Bayes-optimal T<=16 Tree16 selection inside the draft graph.
     void set_tree16_mode(bool on, bool tail_sink = true);
     bool tree16_mode() const { return tree16_mode_; }
+    /// The tree16 selector's edge score, u_scale * unary + c_scale * selector dot, and how many children an expanded
+    /// node offers (1..16). Defaults 1, 0.75, 4. Set before the first draft (the draft graphs bake them in).
+    void set_tree16_scoring(float u_scale, float c_scale, int max_push) {
+        tree_u_scale_ = u_scale;
+        tree_c_scale_ = c_scale;
+        tree_push_ = max_push;
+    }
     /// Populate `plan` (T<=16) from the most recent draft() / draft_block_only() when tree16_mode() is enabled.
     void last_tree16(strata::spec::TreePlan16& plan) const;
 
@@ -351,6 +358,9 @@ private:
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
     bool tree16_mode_ = false;
+    float tree_u_scale_ = 1.0f;
+    float tree_c_scale_ = 0.75f;
+    int tree_push_ = 4;
     bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)

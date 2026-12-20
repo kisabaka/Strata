@@ -3654,7 +3654,7 @@ void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd
 // ============================================================================
 namespace {
 constexpr int kDf2Tree16MaxN = 32;
-constexpr int kDf2Tree16Frontier = 192;
+constexpr int kDf2Tree16Frontier = 512;
 
 __device__ __forceinline__ float df2_t16_bf16(uint16_t u) {
     return __uint_as_float((uint32_t) u << 16);
@@ -3681,7 +3681,7 @@ __global__ void __launch_bounds__(256) df2_select_tree16_kernel(
     const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows, int max_nodes,
     const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, int32_t* __restrict__ out_parent,
     int32_t* __restrict__ out_depth, uint32_t* __restrict__ out_anc, float* __restrict__ out_reach,
-    const float* __restrict__ log_z_tail) {
+    const float* __restrict__ log_z_tail, float u_scale, float c_scale, int max_push) {
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
     __shared__ float sprob[kDf2TopK];
@@ -3804,7 +3804,7 @@ __global__ void __launch_bounds__(256) df2_select_tree16_kernel(
                     }
                 }
                 acc = df2_t16_wsum32(acc);
-                if (lane == 0) sc[j] = fmaf(0.75f, acc, unary[d * kDf2TopK + j]);
+                if (lane == 0) sc[j] = fmaf(c_scale, acc, u_scale * unary[d * kDf2TopK + j]);
             }
             __syncthreads();
 
@@ -3827,7 +3827,7 @@ __global__ void __launch_bounds__(256) df2_select_tree16_kernel(
                 for (int j = 0; j < kDf2TopK; ++j) { sprob[j] = __expf(sc[j] - smax); z += sprob[j]; }
                 const float inv_z = z > 0.0f ? (p_in_top / z) : 0.0f;
                 uint32_t used_mask = 0u;
-                const int k_push = (budget - 1 - u < 4) ? (budget - 1 - u) : 4;
+                const int k_push = (budget - 1 - u < max_push) ? (budget - 1 - u) : max_push;
                 for (int k = 0; k < k_push && f_n < kDf2Tree16Frontier; ++k) {
                     int bj = -1;
                     float bv = -1e30f;
@@ -3863,17 +3863,18 @@ void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
                        const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,
                        const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
                        int32_t* out_depth, uint32_t* out_anc, float* out_reach,
-                       void* stream, bool q4_cb, const float* log_z_tail) {
+                       void* stream, bool q4_cb, const float* log_z_tail, float u_scale, float c_scale, int max_push) {
     if (rank != 256) throw std::invalid_argument("df2_select_tree16: selector rank must be 256");
+    max_push = std::clamp(max_push, 1, kDf2TopK);
     if (rows < 1 || rows > 14) throw std::invalid_argument("df2_select_tree16: rows must be in [1, 14]");
     if (q4_cb) {
         df2_select_tree16_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(
             hp, unary, tok, pred_cb, succ_cb, rank, rows, max_nodes,
-            anchor_tok, out_tok, out_parent, out_depth, out_anc, out_reach, log_z_tail);
+            anchor_tok, out_tok, out_parent, out_depth, out_anc, out_reach, log_z_tail, u_scale, c_scale, max_push);
     } else {
         df2_select_tree16_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(
             hp, unary, tok, pred_cb, succ_cb, rank, rows, max_nodes,
-            anchor_tok, out_tok, out_parent, out_depth, out_anc, out_reach, log_z_tail);
+            anchor_tok, out_tok, out_parent, out_depth, out_anc, out_reach, log_z_tail, u_scale, c_scale, max_push);
     }
     check("df2_select_tree16");
 }

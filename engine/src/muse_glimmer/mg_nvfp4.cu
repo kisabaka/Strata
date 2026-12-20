@@ -75,6 +75,13 @@ __device__ __forceinline__ uint4 ld_stream(const uint4* p) {
     return v;
 }
 
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
+    const uint32_t sa = (uint32_t)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(gmem) : "memory");
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void cp_async_wait0() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
+
 __device__ __forceinline__ uint32_t mul_bf16x2(uint32_t v, __nv_bfloat162 s) {
     __nv_bfloat162 x = *reinterpret_cast<__nv_bfloat162*>(&v);
     x = __hmul2(x, s);
@@ -115,6 +122,10 @@ __global__ void __launch_bounds__(32 * kWarpsK) k_nvfp4_rows(const uint4* __rest
                                                              const __nv_bfloat16* __restrict__ a, float* __restrict__ y,
                                                              __nv_bfloat16* __restrict__ h, int M, int N, int K) {
     __shared__ float red[kWarpsK][NT * 4][32];
+    // the next tile: in registers for one token group; in shared memory for two (cp.async, each lane its own 16-byte
+    // pieces), whose registers would otherwise allow one CTA per SM
+    constexpr bool kSmem = NT == 2;
+    __shared__ __align__(16) uint4 stage[kSmem ? kWarpsK : 1][kTileU4];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
     const int rg = blockIdx.x, nt = K / 512;
     const int t_lo = nt * warp / kWarpsK, t_hi = nt * (warp + 1) / kWarpsK;
@@ -129,14 +140,29 @@ __global__ void __launch_bounds__(32 * kWarpsK) k_nvfp4_rows(const uint4* __rest
         arow[j] = a + (size_t)(aval[j] ? 8 * j + g : 0) * K + 16 * t4;
     }
     const uint4* base = W + (size_t)rg * nt * kTileU4 + lane;
-    uint4 c[9], cn[9];
-    if (t_lo < t_hi) {
+    uint4* st = stage[warp] + lane;
+    auto fetch = [&](int tile) {
 #pragma unroll
-        for (int q = 0; q < 9; ++q) c[q] = ld_stream(base + (size_t)t_lo * kTileU4 + 32 * q);
+        for (int q = 0; q < 9; ++q) cp_async16(st + 32 * q, base + (size_t)tile * kTileU4 + 32 * q);
+        cp_async_commit();
+    };
+    uint4 c[9], cn[kSmem ? 1 : 9];
+    if (t_lo < t_hi) {
+        if constexpr (kSmem) {
+            fetch(t_lo);
+        } else {
+#pragma unroll
+            for (int q = 0; q < 9; ++q) c[q] = ld_stream(base + (size_t)t_lo * kTileU4 + 32 * q);
+        }
     }
     mg_pdl_wait();  // the weights are loading; the activations come from the previous kernel
     for (int tile = t_lo; tile < t_hi; ++tile) {
-        if (tile + 1 < t_hi) {
+        if constexpr (kSmem) {
+            cp_async_wait0();
+#pragma unroll
+            for (int q = 0; q < 9; ++q) c[q] = st[32 * q];
+            if (tile + 1 < t_hi) fetch(tile + 1);
+        } else if (tile + 1 < t_hi) {
 #pragma unroll
             for (int q = 0; q < 9; ++q) cn[q] = ld_stream(base + (size_t)(tile + 1) * kTileU4 + 32 * q);
         }
@@ -148,37 +174,35 @@ __global__ void __launch_bounds__(32 * kWarpsK) k_nvfp4_rows(const uint4* __rest
             const __nv_bfloat162 sl = __floats2bfloat162_rn(fl, fl), sh = __floats2bfloat162_rn(fh, fh);
             const uint32_t lo[2] = {c[kt].x, c[kt].y}, hi[2] = {c[kt].z, c[kt].w};
             const int k0 = (8 * tile + kt) * 64;
-            // one token group: its 16 activations in two 16-byte loads; two: 4-byte loads per MMA (fewer registers)
-            uint4 av0 = make_uint4(0u, 0u, 0u, 0u), av1 = av0;
-            if (NT == 1 && aval[0]) {
-                const uint4* ap = reinterpret_cast<const uint4*>(arow[0] + k0);
-                av0 = __ldg(ap);
-                av1 = __ldg(ap + 1);
-            }
+            // the block's 16 weights of each row as four A fragments, then per token group its 16 activations in
+            // two 16-byte loads and four MMAs
+            uint32_t af[4][4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t ql = lo[i >> 1] >> (16 * (i & 1)), qh = hi[i >> 1] >> (16 * (i & 1));
-                uint32_t af[4];
-                af[0] = mul_bf16x2(e2m1x2_bf16(ql), sl);
-                af[1] = mul_bf16x2(e2m1x2_bf16(qh), sh);
-                af[2] = mul_bf16x2(e2m1x2_bf16(ql >> 4), sl);
-                af[3] = mul_bf16x2(e2m1x2_bf16(qh >> 4), sh);
-                if (NT == 1) {
-                    const uint32_t w0[4] = {av0.x, av0.y, av0.z, av0.w};
-                    const uint32_t w1[4] = {av1.x, av1.y, av1.z, av1.w};
-                    mma_bf16(acc[0], af, w0[i], w1[i]);
-                } else {
+                af[i][0] = mul_bf16x2(e2m1x2_bf16(ql), sl);
+                af[i][1] = mul_bf16x2(e2m1x2_bf16(qh), sh);
+                af[i][2] = mul_bf16x2(e2m1x2_bf16(ql >> 4), sl);
+                af[i][3] = mul_bf16x2(e2m1x2_bf16(qh >> 4), sh);
+            }
 #pragma unroll
-                    for (int j = 0; j < NT; ++j) {
-                        const unsigned int* ap = reinterpret_cast<const unsigned int*>(arow[j] + k0 + 2 * i);
-                        const uint32_t b0 = aval[j] ? __ldg(ap) : 0u, b1 = aval[j] ? __ldg(ap + 4) : 0u;
-                        mma_bf16(acc[j], af, b0, b1);
-                    }
+            for (int j = 0; j < NT; ++j) {
+                uint4 av0 = make_uint4(0u, 0u, 0u, 0u), av1 = av0;
+                if (aval[j]) {
+                    const uint4* ap = reinterpret_cast<const uint4*>(arow[j] + k0);
+                    av0 = __ldg(ap);
+                    av1 = __ldg(ap + 1);
                 }
+                const uint32_t w0[4] = {av0.x, av0.y, av0.z, av0.w};
+                const uint32_t w1[4] = {av1.x, av1.y, av1.z, av1.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) mma_bf16(acc[j], af[i], w0[i], w1[i]);
             }
         }
+        if constexpr (!kSmem) {
 #pragma unroll
-        for (int q = 0; q < 9; ++q) c[q] = cn[q];
+            for (int q = 0; q < 9; ++q) c[q] = cn[q];
+        }
     }
 #pragma unroll
     for (int j = 0; j < NT; ++j)

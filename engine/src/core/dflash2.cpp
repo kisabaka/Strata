@@ -1135,7 +1135,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                                   out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
                                   reinterpret_cast<uint32_t*>(out_tok_ + 224),
                                   reinterpret_cast<float*>(out_tok_ + 256),
-                                  tcs, cb_q4, d_lzt);
+                                  tcs, cb_q4, d_lzt, tree_u_scale_, tree_c_scale_, tree_push_);
             } else {
                 df2_select_tree(hsel_, topval_, toptok_,
                                 reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
@@ -2686,7 +2686,7 @@ bool Dflash2Drafter::record_block_2branch(cudaStream_t cs, int n_prefix, bool us
                           out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
                           reinterpret_cast<uint32_t*>(out_tok_ + 224),
                           reinterpret_cast<float*>(out_tok_ + 256),
-                          cs, cb_q4, d_lzt0);
+                          cs, cb_q4, d_lzt0, tree_u_scale_, tree_c_scale_, tree_push_);
         df2_select_tree16(hsel_ + (size_t) m * (size_t) rank_, topval_ + (size_t) m * 16u, toptok_ + (size_t) m * 16u,
                           reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
                           reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
@@ -2694,7 +2694,7 @@ bool Dflash2Drafter::record_block_2branch(cudaStream_t cs, int n_prefix, bool us
                           out_tok_ + 512, out_tok_ + 544, out_tok_ + 576,
                           reinterpret_cast<uint32_t*>(out_tok_ + 608),
                           reinterpret_cast<float*>(out_tok_ + 640),
-                          cs, cb_q4, d_lzt1);
+                          cs, cb_q4, d_lzt1, tree_u_scale_, tree_c_scale_, tree_push_);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
