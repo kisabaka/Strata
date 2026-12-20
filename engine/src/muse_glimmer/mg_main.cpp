@@ -50,7 +50,7 @@ int usage() {
         "  --pp N  --tg N  --repeats N\n"
         "  --reference-attention   use the plain attention kernels, not the tensor-core ones (for tests)\n"
         "  --gen N [--gen-out FILE]  with --tokens / --tokens-file: continue the prompt greedily for N tokens\n"
-        "  --draft-pack FILE [--draft-max N] [--draft-tree]  with --gen: speculative decoding with a DFlash2\n"
+        "  --draft-pack FILE [--draft-max N] [--draft-tree]  with --gen or --serve: speculative decoding with a DFlash2\n"
         "                          drafter pack; --draft-tree checks a tree of candidates per round\n"
         "  --profile               with --bench: one more run that times every stage (itself slower)\n"
         "  --ctx N                 context length (default 4096)\n"
@@ -247,6 +247,11 @@ int main(int argc, char** argv) {
             if (q == std::string::npos) q = stop_ids_arg.size();
             if (q > p) so.extra_stop_ids.push_back((int32_t)std::atoi(stop_ids_arg.substr(p, q - p).c_str()));
             p = q + 1;
+        }
+        strata::muse_glimmer::MgDrafter drafter;
+        if (!draft_pack.empty()) {
+            if (!drafter.load(eng, draft_pack, draft_max, draft_tree, err)) { std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str()); return 1; }
+            so.drafter = &drafter;
         }
         return strata::muse_glimmer::mg_run_serve(eng, so);
     }

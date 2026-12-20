@@ -84,8 +84,9 @@ void say(const char* fmt, ...) {
 
 int mg_run_serve(MgEngine& eng, const MgServeOpts& opts) {
     const MgConfig& cfg = eng.config();
-    say("INFO engine=strata-muse-glimmer-serve-0 arch=muse-glimmer backend=cuda gpus=1 blocks=%d vocab=%d chunk=%d dflash=0 images=0\n",
-        cfg.n_layer, cfg.n_vocab, eng.chunk());
+    MgDrafter* const drafter = opts.drafter;
+    say("INFO engine=strata-muse-glimmer-serve-0 arch=muse-glimmer backend=cuda gpus=1 blocks=%d vocab=%d chunk=%d dflash=%d images=0\n",
+        cfg.n_layer, cfg.n_vocab, eng.chunk(), drafter != nullptr ? 1 : 0);
     say("READY %d stop\n", eng.n_ctx());
 
     std::vector<int32_t> stop_ids = opts.extra_stop_ids;
@@ -197,6 +198,8 @@ int mg_run_serve(MgEngine& eng, const MgServeOpts& opts) {
         if (!eng.can_truncate((int64_t)reused)) reused = 0;  // the windowed layers no longer hold that far back
         eng.truncate((int64_t)reused);
         history.resize(reused);
+        // the drafter's cache is kept by position: a reused prefix stays valid, the new rows overwrite the rest
+        if (drafter != nullptr && reused == 0) drafter->reset();
         if (reused > 0) say("RESUME %zu\n", reused);
 
         std::string err;
@@ -210,6 +213,12 @@ int mg_run_serve(MgEngine& eng, const MgServeOpts& opts) {
             const size_t n = std::min((size_t)eng.chunk(), ids.size() - off);
             const bool last = off + n == ids.size();
             if (!eng.eval(ids.data() + off, (int)n, last ? 1 : 0, err)) {
+                failed = true;
+                break;
+            }
+            // the drafter looks back 2048 positions: rows further from the prompt's end are of no use to it
+            if (drafter != nullptr && off + n + 2048 + (size_t)eng.chunk() > ids.size() &&
+                !drafter->prompt_rows((int)n, (int64_t)off, last, err)) {
                 failed = true;
                 break;
             }
@@ -238,7 +247,62 @@ int mg_run_serve(MgEngine& eng, const MgServeOpts& opts) {
         long long made = 0;
         const char* finish = "length";
         const double t1 = now_ms();
-        for (;;) {
+        const bool greedy = sp.temperature <= 0.0f || sp.top_k == 1;
+        long long d_acc = 0, d_made = 0;
+        if (drafter != nullptr && greedy) {
+            // drafting rounds: the anchor is chosen but not evaluated; a round evaluates it with the drafts and
+            // returns the tokens the target picks after it, the last of them the next anchor
+            const MgDraftStats st0 = drafter->stats();
+            int32_t anchor = (int32_t)mg_sample(eng.logits().data(), cfg.n_vocab, sp, rng, work);
+            std::vector<int32_t> out;
+            bool done = false;
+            say("T %d\n", anchor);
+            ++made;
+            if (is_stop_id(anchor)) {
+                finish = "stop";
+                done = true;
+            } else if (made >= max_new) {
+                done = true;
+            }
+            while (!done) {
+                if (stopped()) {
+                    finish = "stopped";
+                    break;
+                }
+                const int64_t p0 = eng.n_past();
+                if (p0 + 17 >= (int64_t)eng.n_ctx()) break;  // no room for a round's rows
+                out.clear();
+                if (!drafter->round(anchor, out, err)) {
+                    failed = true;
+                    break;
+                }
+                history.push_back(anchor);
+                // emit in order; a stop or the length limit inside the round leaves the target holding tokens that
+                // were not sent: it is cut back to the anchor and the tokens before the last one sent
+                size_t j = 0;
+                for (; j < out.size(); ++j) {
+                    say("T %d\n", out[j]);
+                    ++made;
+                    if (is_stop_id(out[j])) {
+                        finish = "stop";
+                        done = true;
+                        break;
+                    }
+                    if (made >= max_new) {
+                        done = true;
+                        break;
+                    }
+                }
+                const size_t sent = std::min(j + 1, out.size());
+                // the target holds the anchor and out[0 .. out.size() - 2]; keep the anchor and out[0 .. sent - 2]
+                if (sent < out.size()) eng.truncate(p0 + (int64_t)sent);
+                history.insert(history.end(), out.begin(), out.begin() + (long)(sent - 1));
+                anchor = out[sent - 1];
+            }
+            const MgDraftStats& st1 = drafter->stats();
+            d_acc = st1.accepted - st0.accepted;
+            d_made = st1.drafted - st0.drafted;
+        } else for (;;) {
             if (stopped()) {
                 finish = "stopped";
                 break;
@@ -263,7 +327,7 @@ int mg_run_serve(MgEngine& eng, const MgServeOpts& opts) {
             history.clear();
             continue;
         }
-        say("DONE %lld %zu %.2f %.2f %s 0 0 %zu\n", made, ids.size(), pp_ms, now_ms() - t1, finish, reused);
+        say("DONE %lld %zu %.2f %.2f %s %lld %lld %zu\n", made, ids.size(), pp_ms, now_ms() - t1, finish, d_acc, d_made, reused);
     }
 
     if (reader.joinable()) {
