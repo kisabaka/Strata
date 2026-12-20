@@ -2,6 +2,7 @@
 #include "mg_kernels.cuh"
 
 #include "nc_kernels.cuh"
+#include "mg_pdl.cuh"
 
 #include <mma.h>
 
@@ -118,6 +119,8 @@ __global__ void k_embed_f32(const float* table, const int32_t* toks, float* out,
 // the end of one sub-block and the start of the next in one launch. N must be a multiple of 32 for the image.
 __global__ void k_post_norm(const float* o, const float* w_post, float eps_post, float* x, const float* w_next,
                             float eps_next, __nv_bfloat16* out_bf16, uint8_t* act, int N, size_t cs, size_t dsz) {
+    mg_pdl_wait();
+    mg_pdl_trigger();
     __shared__ float sh[32];
     const size_t base = (size_t)blockIdx.x * N;
     float ss = 0.0f;
@@ -143,8 +146,60 @@ __global__ void k_post_norm(const float* o, const float* w_post, float eps_post,
     }
 }
 
+// k_post_norm for N <= PER * TH: each thread keeps its elements in registers, all loads issued at once (the norm
+// weights before the PDL wait).
+template <int PER, int TH>
+__global__ void __launch_bounds__(TH) k_post_norm_reg(const float* __restrict__ o, const float* __restrict__ w_post, float eps_post,
+                                float* __restrict__ x, const float* __restrict__ w_next, float eps_next,
+                                __nv_bfloat16* __restrict__ out_bf16, uint8_t* __restrict__ act, int N, size_t cs,
+                                size_t dsz) {
+    __shared__ float sh[32];
+    const size_t base = (size_t)blockIdx.x * N;
+    float wp[PER], wn[PER], ov[PER], xv[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int i = threadIdx.x + k * TH;
+        wp[k] = i < N ? w_post[i] : 0.0f;
+        wn[k] = i < N && w_next != nullptr ? w_next[i] : 0.0f;
+    }
+    mg_pdl_wait();
+    mg_pdl_trigger();
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int i = threadIdx.x + k * TH;
+        ov[k] = i < N ? o[base + i] : 0.0f;
+        xv[k] = i < N ? x[base + i] : 0.0f;
+    }
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < PER; ++k) ss = fmaf(ov[k], ov[k], ss);
+    const float rs = rsqrtf(block_sum(ss, sh) / (float)N + eps_post);
+    float ss2 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int i = threadIdx.x + k * TH;
+        xv[k] = xv[k] + ov[k] * rs * wp[k];
+        if (i < N) x[base + i] = xv[k];
+        ss2 = fmaf(xv[k], xv[k], ss2);
+    }
+    if (w_next == nullptr) return;
+    const float rs2 = rsqrtf(block_sum(ss2, sh) / (float)N + eps_next);
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int i = threadIdx.x + k * TH;
+        if (i >= N) continue;
+        __nv_bfloat16 b;
+        const float h = bf16_round(xv[k] * rs2 * wn[k], b);
+        if (out_bf16 != nullptr) out_bf16[base + i] = b;
+        if (act != nullptr) emit_act_block(act + (size_t)blockIdx.x * cs, N, dsz, i >> 5, lane, h);
+    }
+}
+
 __global__ void k_rmsnorm(const float* x, const float* w, float eps, const float* add, float* out_f32,
                           __nv_bfloat16* out_bf16, uint8_t* act, int N, size_t cs, size_t dsz) {
+    mg_pdl_wait();
+    mg_pdl_trigger();
     __shared__ float sh[32];
     const size_t base = (size_t)blockIdx.x * N;
     float ss = 0.0f;
@@ -202,6 +257,8 @@ __global__ void k_head_norm_rope(const float* x, int x_stride, const float* w, f
 __global__ void k_qk_norm(const float* a, int a_stride, int k_off, int v_off, const float* wq, const float* wk,
                           float eps, int rope, float base, long long pos0, __half* qh, __half* kc, __half* vc,
                           int H, int HKV, int D, int cap, const int32_t* depth) {
+    mg_pdl_wait();
+    mg_pdl_trigger();
     __shared__ float sh[32];
     __shared__ float val[256];
     const int per = H + HKV;
@@ -320,6 +377,7 @@ __global__ void __launch_bounds__(128) k_attn_tc(const __half* __restrict__ q, c
                                                  int splits, int adaptive, float scale,
                                                  const int32_t* __restrict__ depth, const __half* __restrict__ pk,
                                                  const __half* __restrict__ pv, long long tile_base) {
+    mg_pdl_wait();
     using namespace nvcuda;
     constexpr int D = ND * 16;
     constexpr int PS = 16 * D + 32;
@@ -440,6 +498,8 @@ __global__ void __launch_bounds__(128) k_attn_tc(const __half* __restrict__ q, c
 
 // One block of 1024 threads per row: the index of the largest value, the lowest index among equals.
 __global__ void __launch_bounds__(1024) k_argmax_rows(const float* __restrict__ x, int N, int32_t* __restrict__ out) {
+    mg_pdl_wait();
+    mg_pdl_trigger();
     __shared__ float sv[32];
     __shared__ int si[32];
     const float* row = x + (size_t)blockIdx.x * N;
@@ -477,6 +537,8 @@ __global__ void __launch_bounds__(1024) k_argmax_rows(const float* __restrict__ 
 __global__ void k_tree_gather(const __half* __restrict__ kc, const __half* __restrict__ vc, __half* __restrict__ pk,
                               __half* __restrict__ pv, const int32_t* __restrict__ depth,
                               const int32_t* __restrict__ anc, long long pos0, long long tile_base, int cap, int KD) {
+    mg_pdl_wait();
+    mg_pdl_trigger();
     const int m = blockIdx.x >> 5, j = blockIdx.x & 31;
     const long long q = tile_base + j;
     long long src = -1;
@@ -511,6 +573,8 @@ __global__ void k_tree_commit(const MgKvRef* __restrict__ tab, const int32_t* __
 __global__ void k_attn_tc_merge(const float* __restrict__ part, float* __restrict__ out, int H, int HKV, int D,
                                 int splits, const float* __restrict__ gate, int gate_stride,
                                 __nv_bfloat16* __restrict__ out_bf16, uint8_t* __restrict__ act, size_t cs, size_t dsz) {
+    mg_pdl_wait();
+    mg_pdl_trigger();
     const int PS = 16 * D + 32;
     const int m = blockIdx.x / H, hq = blockIdx.x % H;
     const int g = hq >> 4, h = hq & 15;
@@ -548,6 +612,8 @@ __global__ void k_gate_bf16(const float* a, const float* g, int g_stride, __nv_b
 // gate, up: rows in_stride apart; out [M][N] dense. With an image, N must be a multiple of the block size (256).
 __global__ void k_swiglu_bf16(const float* gate, const float* up, int in_stride, __nv_bfloat16* out, uint8_t* act,
                               int N, long long n, size_t cs, size_t dsz) {
+    mg_pdl_wait();
+    mg_pdl_trigger();
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const long long m = i / N;
@@ -562,6 +628,8 @@ __global__ void k_swiglu_bf16(const float* gate, const float* up, int in_stride,
 }
 
 __global__ void k_logit_finish(float* x, float scale, float softcap, long long n) {
+    mg_pdl_wait();
+    mg_pdl_trigger();
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const float v = x[i] * scale;
@@ -672,19 +740,24 @@ size_t mg_act_col_bytes(int K) { return act_cs(K); }
 
 void mg_rmsnorm(const float* x, const float* w, float eps, const float* add, float* out_f32, __nv_bfloat16* out_bf16,
                 int M, int N, cudaStream_t s, uint8_t* act) {
-    k_rmsnorm<<<M, norm_threads(M), 0, s>>>(x, w, eps, add, out_f32, out_bf16, act, N, act_cs(N), act_dsz(N));
+    mg_launch(k_rmsnorm, dim3(M), dim3(norm_threads(M)), 0, s, x, w, eps, add, out_f32, out_bf16, act, N, act_cs(N), act_dsz(N));
 }
 
 void mg_post_norm(const float* o, const float* w_post, float eps_post, float* x, const float* w_next, float eps_next,
                   __nv_bfloat16* out_bf16, uint8_t* act, int M, int N, cudaStream_t s) {
-    k_post_norm<<<M, norm_threads(M), 0, s>>>(o, w_post, eps_post, x, w_next, eps_next, out_bf16, act, N,
-                                  act_cs(N), act_dsz(N));
+    const int th = norm_threads(M);
+    if (th == 1024 && N <= 16 * 512)  // single rows and small batches
+        mg_launch(k_post_norm_reg<16, 512>, dim3(M), dim3(512), 0, s, o, w_post, eps_post, x, w_next, eps_next, out_bf16, act, N,
+                  act_cs(N), act_dsz(N));
+    else
+        mg_launch(k_post_norm, dim3(M), dim3(th), 0, s, o, w_post, eps_post, x, w_next, eps_next, out_bf16, act, N,
+                  act_cs(N), act_dsz(N));
 }
 
 void mg_qk_norm(const float* a, int a_stride, int k_off, int v_off, const float* wq, const float* wk, float eps,
                 bool rope, float base, int64_t pos0, __half* qh, __half* kc, __half* vc, int cap, int M, int H, int HKV,
                 int D, cudaStream_t s, const int32_t* depth) {
-    k_qk_norm<<<M * (H + HKV), D, 0, s>>>(a, a_stride, k_off, v_off, wq, wk, eps, rope ? 1 : 0, base, (long long)pos0,
+    mg_launch(k_qk_norm, dim3(M * (H + HKV)), dim3(D), 0, s, a, a_stride, k_off, v_off, wq, wk, eps, rope ? 1 : 0, base, (long long)pos0,
                                           qh, kc, vc, H, HKV, D, cap, depth);
 }
 
@@ -725,7 +798,7 @@ void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int ca
         depth = tree->depth;
         pk = tree->pk;
         pv = tree->pv;
-        k_tree_gather<<<M * 32, KD < 256 ? KD : 256, 0, s>>>(kc, vc, tree->pk, tree->pv, tree->depth, tree->anc,
+        mg_launch(k_tree_gather, dim3(M * 32), dim3(KD < 256 ? KD : 256), 0, s, kc, vc, tree->pk, tree->pv, tree->depth, tree->anc,
                                                               (long long)pos0, tile_base, cap, KD);
     }
     int splits = 1;
@@ -737,9 +810,9 @@ void mg_attention_tc(const __half* q, const __half* kc, const __half* vc, int ca
     }
     const long long items = (long long)M * HKV * splits;
     const unsigned blocks = (unsigned)((items + 3) / 4);
-    if (D == 128) k_attn_tc<8><<<blocks, 128, 0, s>>>(q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale, depth, pk, pv, tile_base);
-    else k_attn_tc<2><<<blocks, 128, 0, s>>>(q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale, depth, pk, pv, tile_base);
-    k_attn_tc_merge<<<M * H, D, 0, s>>>(part, out, H, HKV, D, splits, gate, gate_stride, out_bf16, act,
+    if (D == 128) mg_launch(k_attn_tc<8>, dim3(blocks), dim3(128), 0, s, q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale, depth, pk, pv, tile_base);
+    else mg_launch(k_attn_tc<2>, dim3(blocks), dim3(128), 0, s, q, kc, vc, part, M, H, HKV, (long long)pos0, window, cap, splits, adaptive, scale, depth, pk, pv, tile_base);
+    mg_launch(k_attn_tc_merge, dim3(M * H), dim3(D), 0, s, part, out, H, HKV, D, splits, gate, gate_stride, out_bf16, act,
                                         act_cs(H * D), act_dsz(H * D));
 }
 
@@ -751,7 +824,7 @@ void mg_gate_bf16(const float* a, const float* g, int g_stride, __nv_bfloat16* o
 void mg_swiglu_bf16(const float* gate, const float* up, int in_stride, __nv_bfloat16* out, int M, int N, cudaStream_t s,
                     uint8_t* act) {
     const long long n = (long long)M * N;
-    k_swiglu_bf16<<<grid_for(n, 256), 256, 0, s>>>(gate, up, in_stride, out, act, N, n,
+    mg_launch(k_swiglu_bf16, dim3(grid_for(n, 256)), dim3(256), 0, s, gate, up, in_stride, out, act, N, n,
                                                    act_cs(N), act_dsz(N));
 }
 
@@ -765,11 +838,11 @@ void mg_q8_0_rows_f32(const uint8_t* W, const uint8_t* act_img, float* C, int M,
 }
 
 void mg_logit_finish(float* x, float scale, float softcap, int64_t n, cudaStream_t s) {
-    k_logit_finish<<<grid_for(n, 256), 256, 0, s>>>(x, scale, softcap, (long long)n);
+    mg_launch(k_logit_finish, dim3(grid_for(n, 256)), dim3(256), 0, s, x, scale, softcap, (long long)n);
 }
 
 void mg_argmax_rows(const float* x, int M, int N, int32_t* out, cudaStream_t s) {
-    k_argmax_rows<<<M, 1024, 0, s>>>(x, N, out);
+    mg_launch(k_argmax_rows, dim3(M), dim3(1024), 0, s, x, N, out);
 }
 
 void mg_tree_commit(const MgKvRef* tab, int n_layers, const int32_t* path, int64_t pos0, int k, int KD, cudaStream_t s) {

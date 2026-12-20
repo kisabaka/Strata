@@ -110,9 +110,13 @@ class MgEngine {
     uint64_t weight_bytes() const { return weight_bytes_; }
 
   private:
-    /// Load the named matrices (all n_in wide, the same format) as one, rows appended in the order given.
+    /// Load the named matrices (all n_in wide, the same format) as one, rows appended in the order given. glu (two
+    /// equal parts, gate then up): an NVFP4 matrix gets its rows interleaved by 8 (mg_interleave8_rows) so its
+    /// product can end in SwiGLU.
     bool load_linear(const strata::nemochonk::NcGgufDir& g, const std::vector<std::string>& names,
-                     const std::vector<int>& n_outs, int n_in, strata::nemochonk::NcLinearWeight& w, std::string& err);
+                     const std::vector<int>& n_outs, int n_in, strata::nemochonk::NcLinearWeight& w, std::string& err,
+                     bool glu = false);
+    bool ff_glu_ = false;  ///< the FFN gate | up matrices are NVFP4 with interleaved rows
     bool load_vec(const strata::nemochonk::NcGgufDir& g, const std::string& name, int n, float*& dst, std::string& err);
     void linear(const __nv_bfloat16* a, const strata::nemochonk::NcLinearWeight& w, float* c, int m);
     void linear_img(const uint8_t* img, const strata::nemochonk::NcLinearWeight& w, float* c, int m);

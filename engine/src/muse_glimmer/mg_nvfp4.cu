@@ -13,6 +13,7 @@
 // MMAs: in MMA i it takes weights 2 i, 2 i + 1, 2 i + 8, 2 i + 9 of its group, so the K order inside a block is
 // permuted, the same way for the activations.
 #include "mg_nvfp4.cuh"
+#include "mg_pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -105,10 +106,14 @@ __global__ void k_nvfp4_fragment_order(const uint8_t* __restrict__ src, uint8_t*
 // y[m][n] = row_scale[n] * sum_k W[n][k] a[m][k] for m < M <= 8 * NT. A CTA: 16 rows; its 8 warps each take a fixed
 // share of the 512-weight tiles, loading a whole tile (nine 16-byte loads a lane) one tile ahead, and the shares are
 // added in warp order. Nothing depends on M, so a row's result is the same whatever M is.
-template <int NT>
+//
+// GLU: the matrix is gate | up with rows interleaved by mg_nvfp4_interleave8_rows (in each 16 rows, 8 gate rows, then
+// the same 8 up rows), so a lane holds gate and up of one column; the CTA writes SwiGLU(gate, up) as BF16 to
+// h[m][N / 2] instead of y.
+template <int NT, bool GLU>
 __global__ void __launch_bounds__(32 * kWarpsK) k_nvfp4_rows(const uint4* __restrict__ W, const float* __restrict__ row_scale,
                                                              const __nv_bfloat16* __restrict__ a, float* __restrict__ y,
-                                                             int M, int N, int K) {
+                                                             __nv_bfloat16* __restrict__ h, int M, int N, int K) {
     __shared__ float red[kWarpsK][NT * 4][32];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
     const int rg = blockIdx.x, nt = K / 512;
@@ -129,6 +134,7 @@ __global__ void __launch_bounds__(32 * kWarpsK) k_nvfp4_rows(const uint4* __rest
 #pragma unroll
         for (int q = 0; q < 9; ++q) c[q] = ld_stream(base + (size_t)t_lo * kTileU4 + 32 * q);
     }
+    mg_pdl_wait();  // the weights are loading; the activations come from the previous kernel
     for (int tile = t_lo; tile < t_hi; ++tile) {
         if (tile + 1 < t_hi) {
 #pragma unroll
@@ -182,15 +188,50 @@ __global__ void __launch_bounds__(32 * kWarpsK) k_nvfp4_rows(const uint4* __rest
     if (warp != 0) return;
     // C fragment: acc[j][0..1] row g, tokens 8 j + 2 t4 (+1); acc[j][2..3] row g + 8
 #pragma unroll
-    for (int j = 0; j < NT; ++j)
+    for (int j = 0; j < NT; ++j) {
+        float v[4];
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            float v = 0.0f;
+            v[e] = 0.0f;
 #pragma unroll
-            for (int w = 0; w < kWarpsK; ++w) v += red[w][4 * j + e][lane];
-            const int t = 8 * j + 2 * t4 + (e & 1), n = 16 * rg + g + (e >> 1) * 8;
-            if (t < M) y[(size_t)t * N + n] = v * row_scale[n];
+            for (int w = 0; w < kWarpsK; ++w) v[e] += red[w][4 * j + e][lane];
+            v[e] *= row_scale[16 * rg + g + (e >> 1) * 8];
         }
+#pragma unroll
+        for (int e = 0; e < (GLU ? 2 : 4); ++e) {
+            const int t = 8 * j + 2 * t4 + (e & 1);
+            if (t >= M) continue;
+            if (GLU) {
+                const float gt = v[e], up = v[e + 2];
+                h[(size_t)t * (N / 2) + 8 * rg + g] = __float2bfloat16_rn(gt / (1.0f + expf(-gt)) * up);
+            } else {
+                y[(size_t)t * N + 16 * rg + g + (e >> 1) * 8] = v[e];
+            }
+        }
+    }
+}
+
+// [rows][row_bytes] -> rows interleaved by 8: in each 16 rows, rows 8 q .. 8 q + 7 of the first half, then the same
+// of the second half. One thread per 4 bytes.
+__global__ void k_interleave8_rows(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, int rows, int row_words) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)rows * row_words) return;
+    const int p = (int)(i / row_words), w = (int)(i % row_words);
+    const int q = p >> 4, r = p & 15, half = rows / 2;
+    const int from = (r < 8 ? 0 : half) + 8 * q + (r & 7);
+    dst[i] = src[(size_t)from * row_words + w];
+}
+
+// SwiGLU of an interleaved gate | up product [M][N] (see k_interleave8_rows) -> BF16 [M][N / 2].
+__global__ void k_swiglu_il(const float* __restrict__ c, __nv_bfloat16* __restrict__ h, int N, long long n) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int F = N / 2;
+    const long long m = i / F;
+    const int f = (int)(i % F);
+    const float* row = c + (size_t)m * N + 16 * (f >> 3) + (f & 7);
+    const float gt = row[0], up = row[8];
+    h[i] = __float2bfloat16_rn(gt / (1.0f + expf(-gt)) * up);
 }
 
 // Code (4 bits) and scale byte of weight (n, k) in fragment order.
@@ -274,8 +315,29 @@ void mg_nvfp4_to_fragment_order(const uint8_t* src, uint8_t* dst, int N, int K, 
 void mg_nvfp4_rows_f32(const uint8_t* W, const float* row_scale, const __nv_bfloat16* a, float* y, int M, int N, int K,
                        cudaStream_t s) {
     const uint4* w = reinterpret_cast<const uint4*>(W);
-    if (M <= 8) k_nvfp4_rows<1><<<(unsigned)(N / 16), 32 * kWarpsK, 0, s>>>(w, row_scale, a, y, M, N, K);
-    else k_nvfp4_rows<2><<<(unsigned)(N / 16), 32 * kWarpsK, 0, s>>>(w, row_scale, a, y, M, N, K);
+    __nv_bfloat16* none = nullptr;
+    if (M <= 8) mg_launch(k_nvfp4_rows<1, false>, dim3(N / 16), dim3(32 * kWarpsK), 0, s, w, row_scale, a, y, none, M, N, K);
+    else mg_launch(k_nvfp4_rows<2, false>, dim3(N / 16), dim3(32 * kWarpsK), 0, s, w, row_scale, a, y, none, M, N, K);
+}
+
+void mg_nvfp4_rows_swiglu(const uint8_t* W, const float* row_scale, const __nv_bfloat16* a, __nv_bfloat16* h, int M,
+                          int N, int K, cudaStream_t s) {
+    const uint4* w = reinterpret_cast<const uint4*>(W);
+    float* none = nullptr;
+    if (M <= 8) mg_launch(k_nvfp4_rows<1, true>, dim3(N / 16), dim3(32 * kWarpsK), 0, s, w, row_scale, a, none, h, M, N, K);
+    else mg_launch(k_nvfp4_rows<2, true>, dim3(N / 16), dim3(32 * kWarpsK), 0, s, w, row_scale, a, none, h, M, N, K);
+}
+
+void mg_interleave8_rows(const uint8_t* src, uint8_t* dst, int rows, size_t row_bytes, cudaStream_t s) {
+    const int words = (int)(row_bytes / 4);
+    const long long n = (long long)rows * words;
+    k_interleave8_rows<<<(unsigned)((n + 255) / 256), 256, 0, s>>>(reinterpret_cast<const uint32_t*>(src),
+                                                                 reinterpret_cast<uint32_t*>(dst), rows, words);
+}
+
+void mg_swiglu_interleaved(const float* c, __nv_bfloat16* h, int M, int N, cudaStream_t s) {
+    const long long n = (long long)M * (N / 2);
+    k_swiglu_il<<<(unsigned)((n + 255) / 256), 256, 0, s>>>(c, h, N, n);
 }
 
 void mg_nvfp4_to_bf16(const uint8_t* W, __nv_bfloat16* out, int N, int K, cudaStream_t s) {

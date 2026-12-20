@@ -61,7 +61,7 @@ MgEngine::~MgEngine() {
 }
 
 bool MgEngine::load_linear(const NcGgufDir& g, const std::vector<std::string>& names, const std::vector<int>& n_outs,
-                           int n_in, NcLinearWeight& w, std::string& err) {
+                           int n_in, NcLinearWeight& w, std::string& err, bool glu) {
     size_t total = 0;
     int rows = 0;
     NcQuantType qt = NcQuantType::UNKNOWN;
@@ -123,6 +123,13 @@ bool MgEngine::load_linear(const NcGgufDir& g, const std::vector<std::string>& n
             }
             rs.insert(rs.end(), (size_t)n_outs[i], v);
         }
+        glu = glu && names.size() == 2 && n_outs[0] == n_outs[1] && rows % 16 == 0;
+        if (glu) {
+            std::vector<float> il(rs.size());
+            const int half = rows / 2;
+            for (int p = 0; p < rows; ++p) il[(size_t)p] = rs[(size_t)((p & 15) < 8 ? 0 : half) + 8 * (p >> 4) + (p & 7)];
+            rs.swap(il);
+        }
         float* d_rs = nullptr;
         if (!dev_alloc(d_rs, rs.size(), owned_, err, "NVFP4 scales")) return false;
         cudaMemcpy(d_rs, rs.data(), rs.size() * sizeof(float), cudaMemcpyHostToDevice);
@@ -132,6 +139,12 @@ bool MgEngine::load_linear(const NcGgufDir& g, const std::vector<std::string>& n
         if (cudaMalloc(&tmp, total) != cudaSuccess) {
             err = "out of device memory reordering " + names[0];
             return false;
+        }
+        if (glu) {
+            // gate | up -> interleaved rows, through tmp, back into dev
+            mg_interleave8_rows(dev, tmp, rows, total / (size_t)rows, nullptr);
+            cudaMemcpy(dev, tmp, total, cudaMemcpyDeviceToDevice);
+            ff_glu_ = true;
         }
         cudaMemcpy(tmp, dev, total, cudaMemcpyDeviceToDevice);
         mg_nvfp4_to_fragment_order(tmp, dev, rows, n_in, nullptr);
@@ -220,7 +233,7 @@ bool MgEngine::load(const std::string& path, int device, int n_ctx, int chunk, i
         if (!load_vec(g, p + "attn_k_norm.weight", D, l.k_norm, err)) return false;
         if (!load_vec(g, p + "ffn_norm.weight", E, l.ffn_norm, err)) return false;
         if (!load_vec(g, p + "post_ffw_norm.weight", E, l.post_ffn_norm, err)) return false;
-        if (!load_linear(g, {p + "ffn_gate.weight", p + "ffn_up.weight"}, {F, F}, E, l.w_ff, err)) return false;
+        if (!load_linear(g, {p + "ffn_gate.weight", p + "ffn_up.weight"}, {F, F}, E, l.w_ff, err, true)) return false;
         if (!load_linear(g, {p + "ffn_down.weight"}, {E}, F, l.ffn_down, err)) return false;
         l.cap = cfg_.is_swa[(size_t)il] != 0 ? swa_cap_ : ctx_cap;
         // zeroed: a masked key of a boundary tile must multiply a finite value
@@ -501,9 +514,16 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         // feed-forward
         mg_post_norm(o_, l.post_attn_norm, cfg_.post_eps, x_, l.ffn_norm, cfg_.rms_eps, hb, act, n, E, s);
         mark(kStNorm);
-        run(l.w_ff, h_bf_, a_ff_);  // gate | up
-        mark(kStLinFfn);
-        mg_swiglu_bf16(a_ff_, a_ff_ + F, 2 * F, img ? nullptr : ff_bf_, n, F, s, act);
+        if (ff_glu_ && n <= kMgQ8RowsMax) {
+            // NVFP4 decode and verify: gate | up and SwiGLU in one kernel
+            mg_nvfp4_rows_swiglu(l.w_ff.raw, nvfp4_scale_.at(l.w_ff.raw), h_bf_, ff_bf_, n, 2 * F, E, s);
+            mark(kStLinFfn);
+        } else {
+            run(l.w_ff, h_bf_, a_ff_);  // gate | up
+            mark(kStLinFfn);
+            if (ff_glu_) mg_swiglu_interleaved(a_ff_, ff_bf_, n, 2 * F, s);
+            else mg_swiglu_bf16(a_ff_, a_ff_ + F, 2 * F, img ? nullptr : ff_bf_, n, F, s, act);
+        }
         mark(kStSwiglu);
         run(l.ffn_down, ff_bf_, o_);
         mark(kStLinDown);
@@ -519,6 +539,11 @@ bool MgEngine::eval(const int32_t* toks, int n, int logits_rows, std::string& er
         mark(kStNorm);
     }
 
+    // a launch that failed (resources, shape) leaves its outputs unwritten: stop here rather than go on with them
+    if (const cudaError_t le = cudaPeekAtLastError(); le != cudaSuccess) {
+        err = std::string("a kernel launch failed: ") + cudaGetErrorString(le);
+        return false;
+    }
     logits_.clear();
     best_.clear();
     if (want_logits) {

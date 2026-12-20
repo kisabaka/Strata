@@ -307,6 +307,39 @@ static int test_kernels() {
         // the activations are rounded to 8 bits per block of 32 before the product
         bad += report("Q8_0 x 7..16 rows (int8)", worst, 2e-2);
     }
+    {   // post-attention / post-FFN norm: x += rmsnorm(o) * w_post, then the next layer's input rmsnorm(x) * w_next
+        const int N = 6656;
+        double worst_x = 0.0, worst_h = 0.0;
+        for (int M : {1, 3, 80}) {
+            auto o = rnd((size_t)M * N, g), x0 = rnd((size_t)M * N, g), wp = rnd((size_t)N, g), wn = rnd((size_t)N, g);
+            float* d_o = d.up(o); float* d_x = d.up(x0); float* d_wp = d.up(wp); float* d_wn = d.up(wn);
+            __nv_bfloat16* d_h = d.make<__nv_bfloat16>((size_t)M * N);
+            mg_post_norm(d_o, d_wp, 1e-6f, d_x, d_wn, 1e-6f, d_h, nullptr, M, N, 0);
+            auto gx = d.down(d_x, (size_t)M * N);
+            auto gh = d.down(d_h, (size_t)M * N);
+            std::vector<float> rx((size_t)M * N), rh((size_t)M * N), fh((size_t)M * N);
+            for (int m = 0; m < M; ++m) {
+                double ss = 0.0, ss2 = 0.0;
+                for (int i = 0; i < N; ++i) ss += (double)o[(size_t)m * N + i] * o[(size_t)m * N + i];
+                const double rs = 1.0 / std::sqrt(ss / N + 1e-6);
+                for (int i = 0; i < N; ++i) {
+                    const size_t k = (size_t)m * N + i;
+                    rx[k] = (float)(x0[k] + o[k] * rs * wp[(size_t)i]);
+                    ss2 += (double)rx[k] * rx[k];
+                }
+                const double rs2 = 1.0 / std::sqrt(ss2 / N + 1e-6);
+                for (int i = 0; i < N; ++i) {
+                    const size_t k = (size_t)m * N + i;
+                    rh[k] = (float)(rx[k] * rs2 * wn[(size_t)i]);
+                    fh[k] = __bfloat162float(gh[k]);
+                }
+            }
+            worst_x = std::max(worst_x, rel_err(gx, rx));
+            worst_h = std::max(worst_h, rel_err(fh, rh));
+        }
+        bad += report("post norm: residual (1, 3, 80 rows)", worst_x, 1e-5);
+        bad += report("post norm: next input (BF16)", worst_h, 5e-3);
+    }
     {   // NVFP4 (GGUF type 40): random codes, scales UE4M3 0x28..0x47, per-row matrix scales in 3 parts
         const int N = 48, K = 3584, nb = K / 64;
         std::vector<uint8_t> w((size_t)N * nb * 36);
@@ -348,6 +381,36 @@ static int test_kernels() {
         // weights and activations exact in BF16, FP32 accumulation
         bad += report("NVFP4 x 1..16 rows (BF16 MMA)", worst, 1e-5);
         bad += report("NVFP4 rows the same at every M", same ? 0.0 : 1.0, 0.0);
+        {   // gate | up (rows 0..N/2-1 gate, N/2.. up), interleaved, the product ending in SwiGLU
+            uint8_t* dil = d.make<uint8_t>(w.size());
+            uint8_t* dfo = d.make<uint8_t>(w.size());
+            mg_interleave8_rows(dg, dil, N, (size_t)nb * 36, 0);
+            mg_nvfp4_to_fragment_order(dil, dfo, N, K, 0);
+            std::vector<float> rsi((size_t)N);
+            for (int p = 0; p < N; ++p) rsi[(size_t)p] = rs[(size_t)((p & 15) < 8 ? 0 : N / 2) + 8 * (p >> 4) + (p & 7)];
+            float* drsi = d.up(rsi);
+            __nv_bfloat16* hg = d.make<__nv_bfloat16>((size_t)MM * N / 2);
+            double worst_g = 0.0;
+            for (int M : {1, 9, 16}) {
+                mg_nvfp4_rows_swiglu(dfo, drsi, da, hg, M, N, K, 0);
+                auto got = d.down(hg, (size_t)M * N / 2);
+                std::vector<float> gf(got.size()), ref(got.size());
+                for (int m = 0; m < M; ++m) for (int f = 0; f < N / 2; ++f) {
+                    double gt = 0.0, up = 0.0;
+                    for (int i = 0; i < K; ++i) {
+                        gt += (double)wf[(size_t)f * K + i] * af[(size_t)m * K + i];
+                        up += (double)wf[(size_t)(f + N / 2) * K + i] * af[(size_t)m * K + i];
+                    }
+                    gt *= rs[(size_t)f];
+                    up *= rs[(size_t)(f + N / 2)];
+                    ref[(size_t)m * (N / 2) + f] = (float)(gt / (1.0 + std::exp(-gt)) * up);
+                    gf[(size_t)m * (N / 2) + f] = __bfloat162float(got[(size_t)m * (N / 2) + f]);
+                }
+                worst_g = std::max(worst_g, rel_err(gf, ref));
+            }
+            // the output is rounded to BF16
+            bad += report("NVFP4 gate | up -> SwiGLU (BF16)", worst_g, 5e-3);
+        }
         __nv_bfloat16* wb = d.make<__nv_bfloat16>((size_t)N * K);
         mg_nvfp4_to_bf16(dw, wb, N, K, 0);
         auto hb = d.down(wb, (size_t)N * K);
