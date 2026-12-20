@@ -43,6 +43,7 @@ enum class NcQuantType : uint8_t {
     Q4_1      = 25,  // 32 elems, 20 B
     Q5_0      = 26,  // 32 elems, 22 B
     Q5_1      = 27,  // 32 elems, 24 B
+    NVFP4     = 28,  // GGUF type 40: 64 elems, 36 B (4 UE4M3 scales, one per 16; 32 B of E2M1 codes, split lo/hi)
     UNKNOWN   = 255
 };
 
@@ -62,6 +63,7 @@ inline bool nc_qtype_from_gguf(uint32_t gid, NcQuantType& out) noexcept {
         case 14: out = NcQuantType::Q6_K;      return true;
         case 30: out = NcQuantType::BF16;      return true;
         case 39: out = NcQuantType::MXFP4_BLK; return true;
+        case 40: out = NcQuantType::NVFP4;     return true;
         default: out = NcQuantType::UNKNOWN;   return false;
     }
 }
@@ -84,6 +86,7 @@ inline const char* nc_qtype_name(NcQuantType qt) noexcept {
         case NcQuantType::Q6_K:      return "Q6_K";
         case NcQuantType::MXFP4_OCP: return "MXFP4";
         case NcQuantType::MXFP4_BLK: return "MXFP4_BLK";
+        case NcQuantType::NVFP4:     return "NVFP4";
         case NcQuantType::S4_K:      return "S4_K";
         case NcQuantType::S3_K:      return "S3_K";
         case NcQuantType::S2_K:      return "S2_K";
@@ -104,6 +107,7 @@ inline int nc_qtype_block_elems(NcQuantType qt) noexcept {
         case NcQuantType::Q8_0:
         case NcQuantType::MXFP4_OCP:
         case NcQuantType::MXFP4_BLK: return 32;
+        case NcQuantType::NVFP4:     return 64;
         case NcQuantType::Q2_K:
         case NcQuantType::Q3_K:
         case NcQuantType::Q4_K:
@@ -135,6 +139,7 @@ inline size_t nc_qtype_block_bytes(NcQuantType qt) noexcept {
         case NcQuantType::Q6_K:      return 210;
         case NcQuantType::MXFP4_OCP: return 17;   // 16B packed + 1B UE8M0
         case NcQuantType::MXFP4_BLK: return 17;   // 1B UE8M0 + 16B split lo/hi
+        case NcQuantType::NVFP4:     return 36;   // 4B UE4M3 + 32B split lo/hi per 16
         case NcQuantType::S4_K:      return 134;
         case NcQuantType::S3_K:      return 102;
         case NcQuantType::S2_K:      return 70;
@@ -324,6 +329,28 @@ inline void dequant_mxfp4_blk(const uint8_t* b, float* out) noexcept {
         out[j + 16] = sc * kLut[v >> 4];
     }
 }
+// UE4M3 (GGUF NVFP4 block scales): 4 exponent bits (bias 7), 3 mantissa bits, bit 7 ignored; 0x7F (NaN) reads as 0.
+inline float ue4m3_to_f32(uint8_t x) noexcept {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const int e = (x >> 3) & 0xF, m = x & 0x7;
+    return e == 0 ? std::ldexp((float)m, -9) : std::ldexp(1.0f + (float)m / 8.0f, e - 7);
+}
+// NVFP4 (GGUF type 40), 36 B / 64 elements: d[4] UE4M3 scales, then 4 x 8 bytes; in sub-block s byte j holds
+// element 16 s + j (low nibble) and 16 s + j + 8 (high nibble), E2M1. The tensor's own scale is applied by the caller.
+inline void dequant_nvfp4_block(const uint8_t* b, float* out) noexcept {
+    static constexpr float kLut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    for (int s = 0; s < 4; ++s) {
+        const float sc = ue4m3_to_f32(b[s]);
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t v = b[4 + 8 * s + j];
+            out[16 * s + j]     = sc * kLut[v & 0x0Fu];
+            out[16 * s + j + 8] = sc * kLut[v >> 4];
+        }
+    }
+}
 // Q2_K, 84 B / 256 elements: 16 scale bytes (low nibble scale, high nibble min; one per 16 elements), qs[64] of 2-bit values, d, dmin (fp16).
 // Element e: half h = e/128, plane s = (e%128)/32, lane l = e%32 -> 2 bits at shift 2s of qs[32h + l].
 inline void dequant_q2_k_block(const uint8_t* p, float* out) noexcept {
@@ -426,6 +453,9 @@ inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int6
             return true;
         case NcQuantType::MXFP4_BLK:
             for (int64_t b = 0; b < K / 32; ++b) dequant_mxfp4_blk(src + b * 17, dst + b * 32);
+            return true;
+        case NcQuantType::NVFP4:
+            for (int64_t b = 0; b < K / 64; ++b) dequant_nvfp4_block(src + b * 36, dst + b * 64);
             return true;
         default:
             return false;

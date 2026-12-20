@@ -15,6 +15,7 @@ constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) an
 constexpr int kDf2Kv = 8;              ///< Flash-Next K/V heads
 constexpr int kDf2Gqa = 4;             ///< Flash-Next query heads per K/V head
 constexpr int kDf2Hd = 128;            ///< head dim
+constexpr int kDf2MaxHidden = 7 * 1024; ///< widest drafter (df2_conv_rms_quant carries a row in 1024-wide tiles: 3 up to 3072, 7 above)
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
 constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up to 33 chunks of 64 keys (part: kDf2PartChunks x 8 x 32 x 130 floats)
@@ -93,7 +94,7 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
 
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
-/// rows <= 8, H <= 3072 (H a multiple of 32).
+/// rows <= 8, H <= kDf2MaxHidden (H a multiple of 32).
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream, int block_len = 0);
 /// The block's q (q_heads x 128) and k (k_heads x 128) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).
@@ -193,10 +194,13 @@ void df2_iota_pos_strided(int32_t* pos, int32_t* slot_ids, int32_t pos0, int str
 
 /// R9700 Tree16 Bayes-optimal DFlash2 tree selector (T <= 16, rows in [1, 14]).
 /// Provably maximizes E[C] = 1 + sum_{u=1..N-1} reach(u) over 1-block (wide) or 2-block chained (deep+forked) DFlash2 candidates.
+/// A candidate's edge score is u_scale * unary + c_scale * (selector dot); an expanded node offers its best max_push
+/// candidates (1..16) to the frontier.
 void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
                        const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,
                        const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
                        int32_t* out_depth, uint32_t* out_anc, float* out_reach,
-                       void* stream, bool q4_cb = false, const float* log_z_tail = nullptr);
+                       void* stream, bool q4_cb = false, const float* log_z_tail = nullptr,
+                       float u_scale = 1.0f, float c_scale = 0.75f, int max_push = 4);
 
 }  // namespace strata::kernels

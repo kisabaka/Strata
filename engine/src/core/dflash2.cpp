@@ -396,13 +396,14 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = "dflash2: target tap layers must be distinct and nonnegative";
         return false;
     }
-    // The finish convolution holds three 1024-element tiles. The hidden, MLP and attention
+    // The finish convolution holds up to seven 1024-element tiles. The hidden, MLP and attention
     // widths are GEMM reduction dimensions (multiples of 512); projected outputs need 16 rows.
+    // A drafter trained on a longer block (Muse-Glimmer's: 16) runs its first kRows rows: the anchor and kRows - 1 masks.
     if (tensors_.empty() || taps_.empty() || L_ < 1 || L_ > kMaxLayers ||
         HD_ != kernels::kDf2Hd || NH_ < 4 || NH_ % 4 ||
-        NKV_ < 1 || (NH_ / 4) % NKV_ || (int64_t) NH_ + NKV_ > 65535 || N_ < 512 || N_ > 3072 || N_ % 512 ||
+        NKV_ < 1 || (NH_ / 4) % NKV_ || (int64_t) NH_ + NKV_ > 65535 || N_ < 512 || N_ > kernels::kDf2MaxHidden || N_ % 512 ||
         I_ <= 0 || I_ > INT_MAX / 2 || I_ % 512 || group_ <= 0 || N_ % group_ || conv_stride() % 16 ||
-        window_ < 1 || window_ > kRing - 16 || conv_kernel != 2 || block != kRows ||
+        window_ < 1 || window_ > kRing - 16 || conv_kernel != 2 || block < kRows ||
         top_k != kernels::kDf2TopK || rank_ != 256 || vocab_ <= 0 || vocab_ > INT_MAX ||
         mask_token_ < 0 || mask_token_ >= vocab_) {
         err = "dflash2: unsupported DF2P geometry (check attention heads, 512-wide GEMM tiles, convolution, block, window and selector)";
@@ -1088,7 +1089,9 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs2_, sel_xq, sel_xd);
             cudaEventRecord(ev_hs_[1], cs2_);
         }
-        if (!skip_part("head")) {
+        if (!skip_part("head") && head_fn_) {
+            head_fn_(fn_ + N_, ndraft_, logits_, cs);
+        } else if (!skip_part("head")) {
             // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
             static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
             if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
@@ -1134,7 +1137,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                                   out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
                                   reinterpret_cast<uint32_t*>(out_tok_ + 224),
                                   reinterpret_cast<float*>(out_tok_ + 256),
-                                  tcs, cb_q4, d_lzt);
+                                  tcs, cb_q4, d_lzt, tree_u_scale_, tree_c_scale_, tree_push_);
             } else {
                 df2_select_tree(hsel_, topval_, toptok_,
                                 reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
@@ -1225,7 +1228,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
 bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) {
     if (!parent.bound_ || !blob_shared_) { err = "dflash2: the parent drafter is not bound"; return false; }
     const OnDevice on_device(device_);
-    embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
+    embed_ = parent.embed_; head_fn_ = parent.head_fn_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
     ndraft_ = parent.ndraft_;
     if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
@@ -2505,7 +2508,9 @@ bool Dflash2Drafter::record_block_eagle(cudaStream_t cs, int n_prefix, std::stri
             cudaEventRecord(ev_hs_[1], cs2_);
         }
         static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-        if (il_on && native_mmvq_il_supported(head_type_, n_out_rows, (int) n_dvocab_)) {
+        if (head_fn_) {
+            head_fn_(fn_out, n_out_rows, logits_, cs);
+        } else if (il_on && native_mmvq_il_supported(head_type_, n_out_rows, (int) n_dvocab_)) {
             native_q8_1_interleave(xq_, xil_, N_, n_out_rows, cs);
             native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, n_out_rows, cs);
         } else
@@ -2660,7 +2665,8 @@ bool Dflash2Drafter::record_block_2branch(cudaStream_t cs, int n_prefix, bool us
         df2_gather_2br_rows(fn_, n_prefix, m, N_, fn_2br_, cs);
         native_quantize_q8_1(fn_2br_, xq_, N_, m2, cs);
         df2_quant_rows(fn_2br_, N_, m2, xqp_, xdp_, cs);
-        native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, m2, cs);
+        if (head_fn_) head_fn_(fn_2br_, m2, logits_, cs);
+        else native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, m2, cs);
         df2_topk(logits_, (int) n_dvocab_, dvocab_, m, topscratch_, topval_, toptok_, cs);
         df2_topk(logits_ + (size_t) m * (size_t) n_dvocab_, (int) n_dvocab_, dvocab_, m, topscratch_,
                  topval_ + (size_t) m * 16u, toptok_ + (size_t) m * 16u, cs);
@@ -2685,7 +2691,7 @@ bool Dflash2Drafter::record_block_2branch(cudaStream_t cs, int n_prefix, bool us
                           out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
                           reinterpret_cast<uint32_t*>(out_tok_ + 224),
                           reinterpret_cast<float*>(out_tok_ + 256),
-                          cs, cb_q4, d_lzt0);
+                          cs, cb_q4, d_lzt0, tree_u_scale_, tree_c_scale_, tree_push_);
         df2_select_tree16(hsel_ + (size_t) m * (size_t) rank_, topval_ + (size_t) m * 16u, toptok_ + (size_t) m * 16u,
                           reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
                           reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
@@ -2693,7 +2699,7 @@ bool Dflash2Drafter::record_block_2branch(cudaStream_t cs, int n_prefix, bool us
                           out_tok_ + 512, out_tok_ + 544, out_tok_ + 576,
                           reinterpret_cast<uint32_t*>(out_tok_ + 608),
                           reinterpret_cast<float*>(out_tok_ + 640),
-                          cs, cb_q4, d_lzt1);
+                          cs, cb_q4, d_lzt1, tree_u_scale_, tree_c_scale_, tree_push_);
     } catch (const std::exception& e) {
         err = e.what();
         return false;

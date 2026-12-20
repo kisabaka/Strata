@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 SHARD = re.compile(r"^(?P<stem>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$")
-FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
+FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "muse-glimmer")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
 _INKLING_AUX = re.compile(r"^(?:mmproj|dspark|imatrix|mtp[-_]).*\.gguf$", re.I)
 UNSUPPORTED = ("no nvidia gpu found", "no amd gpu", "nvidia gpu", "not supported", "cannot be used")
 
@@ -124,6 +124,10 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
         if target.is_file() and not nemochonk_family.is_companion_path(target):
             return [target]
         found = nemochonk_family.local_model_in(target)
+        return [found] if found is not None else []
+    if family == "muse-glimmer":                             # Muse-Glimmer 1.5 30B: the one model GGUF (the dflash- / mmproj- companions are not models)
+        from strata_control import muse_glimmer_family
+        found = muse_glimmer_family.local_model_in(folder)
         return [found] if found is not None else []
     if family == "ling-3.2-air":                             # Ling-3.2-Air: the one .strata (the Vision shard is not a model)
         target = Path(folder)
@@ -333,6 +337,25 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             cfg[nemochonk_family.VISION_CONFIG_KEY] = str(vis)
             cfg[nemochonk_family.VISION_DEVICE_KEY] = pl.get("vision_device") or "cpu"          # a card under 24 GB reads pictures on the processor (owner rule), 24 GB or more on the card
             cfg[nemochonk_family.VISION_RAM_KEY] = pl.get("vision_ram_gib", 0.0)
+        if backend:
+            cfg["backend"] = backend
+        return cfg, []
+    if family == "muse-glimmer":                             # Muse-Glimmer 1.5 30B: the person's GGUF on strata-muse-glimmer; serve writes the tokenizer from the GGUF on its first start
+        from strata_control import muse_glimmer_family as MG
+        found = MG.local_model_in(model_dir, model)
+        if found is None:
+            return None, [f"no Muse-Glimmer GGUF is in {model_dir}"]
+        if str(backend or "cuda").lower() not in MG.BACKENDS:
+            return None, [MG.NOT_CUDA_WORDS]
+        off = str(drafting or "").strip().lower() == "off"
+        pack = None if off else MG.find_draft_pack(found, data_dir)
+        if pack is None and not off and notes is not None:
+            notes.append(MG.NO_PACK_NOTE[0].upper() + MG.NO_PACK_NOTE[1:] + ".")
+        exe = MG.local_exe()
+        built = MG.build_run_config(found, str(exe) if exe is not None else f"component:{MG.COMPONENT}", int(context or MG.DEFAULT_CONTEXT), pack)
+        tag = (pack_name or MG.model_key(model)).lower()
+        cfg = {"exe": built["exe"], "args": built["args"], "cwd": str(src), "tokenizer": str(Path(data_dir) / "packs" / tag / "tokenizer"),
+               "model_name": MG.MODEL_NAME, "arch": MG.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "drafting": built["drafting"], "family": MG.FAMILY}
         if backend:
             cfg["backend"] = backend
         return cfg, []

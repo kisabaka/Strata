@@ -153,7 +153,9 @@ INKLING_SHAPE = "inkling2"
 LING32_SHAPE = "ling32"
 #: Mistral 5 NemoChonk-Nano-95B-A7B is the fourth (`strata-nemochonk`, component id strata-nemochonk by the general rule): own program, no Qwen geometry, `--version` names it.
 NEMOCHONK_SHAPE = "nemochonk"
-CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, NEMOCHONK_SHAPE})
+#: Muse-Glimmer 1.5 30B is the fifth (`strata-muse-glimmer`, component id strata-muse-glimmer by the general rule; a shape name has no hyphen): own program, no Qwen geometry.
+MUSE_GLIMMER_SHAPE = "muse_glimmer"
+CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, NEMOCHONK_SHAPE, MUSE_GLIMMER_SHAPE})
 
 
 def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
@@ -165,6 +167,8 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
         base = "strata-ling32"
     elif shape == NEMOCHONK_SHAPE:
         base = "strata-nemochonk"
+    elif shape == MUSE_GLIMMER_SHAPE:
+        base = "strata-muse-glimmer"
     else:
         base = "strata"
     win = target.startswith("windows") if target else (os.name == "nt")
@@ -175,7 +179,7 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
 #: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata build then says "needs a newer engine".
 EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",)}
 #: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs; NemoChonk has its own name here too, so no list or line shows the geometry key).
-PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
+PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", MUSE_GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
 NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata update` (or Download / repair in the app) to fetch the engine for it; "
                "the Strata engine and your other models are not changed.")
 
@@ -281,6 +285,8 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"it could not be started ({exc})"
     first = ((done.stdout or "").strip().splitlines() or [""])[0]
+    if shape == MUSE_GLIMMER_SHAPE and done.returncode == 0 and re.fullmatch(r"\d+\.\d+\.\d+\S*", first.strip()):
+        first = f"strata-muse-glimmer {first.strip()}"         # `strata-muse-glimmer --version` prints the bare version number
     if done.returncode != 0 or not first.startswith("strata"):
         tail = ((done.stderr or "").strip().splitlines() or [first or f"exit {done.returncode}"])[-1]
         return False, tail[:160]
@@ -299,6 +305,9 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
     elif shape == NEMOCHONK_SHAPE:
         # NemoChonk-Nano-95B-A7B's engine has no Qwen geometry either: `strata-nemochonk --version` names it ("strata-nemochonk <version> ...")
         if not first.startswith("strata-nemochonk"):
+            return False, NO_SHAPE_ANSWER
+    elif shape == MUSE_GLIMMER_SHAPE:
+        if not first.startswith("strata-muse-glimmer"):
             return False, NO_SHAPE_ANSWER
     elif shape:
         ok, why = check_geometry(exe, shape, env, timeout)

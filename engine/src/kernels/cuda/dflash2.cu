@@ -2430,6 +2430,9 @@ __global__ void conv_quant_kernel(const float* x_, const float* dyn_, int dyn_st
 
 // h += conv(x) (the finish convolution with its residual), then RMS norm of the new h with `gamma` -> xn (optional) and the planar quantization.
 // One block of 1024 threads per row: a warp owns whole 32-blocks (80 of them for 2560), so the quantization needs no exchange.
+// TILES: how many 1024-wide tiles of the row a thread carries (3 covers H <= 3072: the Qwen drafters; 7 covers H <= 7168:
+// Muse-Glimmer's 6656). The two instances compute the same values for a width both cover.
+template <int TILES>
 __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, const float* dyn_, int dyn_stride, const float* base,
                                                               float* h_, const float* gamma, float* xn_, int H, int group,
                                                               float eps, int8_t* xq_, float* xd_, int block_len) {
@@ -2442,10 +2445,10 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, c
     const int groups = H / group, nb = H / 32;
     __shared__ float red[32];
     pdl_wait();
-    float v[3];
+    float v[TILES];
     float ss = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < TILES; ++j) {
         const int blk = warp + j * 32;
         v[j] = 0.0f;
         if (blk < nb) {
@@ -2470,7 +2473,7 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, c
     const float scale = rsqrtf(tot / (float) H + eps);
     pdl_trigger();
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < TILES; ++j) {
         const int blk = warp + j * 32;
         if (blk < nb) {
             const int c = blk * 32 + lane;
@@ -3273,8 +3276,11 @@ void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* v
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream, int block_len) {
-    if (H > 3 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
-    launch_pdl(conv_rms_quant_kernel, dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd, block_len);
+    if (H > kDf2MaxHidden) throw std::invalid_argument("df2_conv_rms_quant: H too large");
+    if (H <= 3 * 1024)
+        launch_pdl(conv_rms_quant_kernel<3>, dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd, block_len);
+    else
+        launch_pdl(conv_rms_quant_kernel<7>, dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd, block_len);
     check("conv_rms_quant");
 }
 
@@ -3648,7 +3654,7 @@ void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd
 // ============================================================================
 namespace {
 constexpr int kDf2Tree16MaxN = 32;
-constexpr int kDf2Tree16Frontier = 192;
+constexpr int kDf2Tree16Frontier = 512;
 
 __device__ __forceinline__ float df2_t16_bf16(uint16_t u) {
     return __uint_as_float((uint32_t) u << 16);
@@ -3675,7 +3681,7 @@ __global__ void __launch_bounds__(256) df2_select_tree16_kernel(
     const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows, int max_nodes,
     const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, int32_t* __restrict__ out_parent,
     int32_t* __restrict__ out_depth, uint32_t* __restrict__ out_anc, float* __restrict__ out_reach,
-    const float* __restrict__ log_z_tail) {
+    const float* __restrict__ log_z_tail, float u_scale, float c_scale, int max_push) {
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
     __shared__ float sprob[kDf2TopK];
@@ -3798,7 +3804,7 @@ __global__ void __launch_bounds__(256) df2_select_tree16_kernel(
                     }
                 }
                 acc = df2_t16_wsum32(acc);
-                if (lane == 0) sc[j] = fmaf(0.75f, acc, unary[d * kDf2TopK + j]);
+                if (lane == 0) sc[j] = fmaf(c_scale, acc, u_scale * unary[d * kDf2TopK + j]);
             }
             __syncthreads();
 
@@ -3821,7 +3827,7 @@ __global__ void __launch_bounds__(256) df2_select_tree16_kernel(
                 for (int j = 0; j < kDf2TopK; ++j) { sprob[j] = __expf(sc[j] - smax); z += sprob[j]; }
                 const float inv_z = z > 0.0f ? (p_in_top / z) : 0.0f;
                 uint32_t used_mask = 0u;
-                const int k_push = (budget - 1 - u < 4) ? (budget - 1 - u) : 4;
+                const int k_push = (budget - 1 - u < max_push) ? (budget - 1 - u) : max_push;
                 for (int k = 0; k < k_push && f_n < kDf2Tree16Frontier; ++k) {
                     int bj = -1;
                     float bv = -1e30f;
@@ -3857,17 +3863,18 @@ void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
                        const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,
                        const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
                        int32_t* out_depth, uint32_t* out_anc, float* out_reach,
-                       void* stream, bool q4_cb, const float* log_z_tail) {
+                       void* stream, bool q4_cb, const float* log_z_tail, float u_scale, float c_scale, int max_push) {
     if (rank != 256) throw std::invalid_argument("df2_select_tree16: selector rank must be 256");
+    max_push = std::clamp(max_push, 1, kDf2TopK);
     if (rows < 1 || rows > 14) throw std::invalid_argument("df2_select_tree16: rows must be in [1, 14]");
     if (q4_cb) {
         df2_select_tree16_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(
             hp, unary, tok, pred_cb, succ_cb, rank, rows, max_nodes,
-            anchor_tok, out_tok, out_parent, out_depth, out_anc, out_reach, log_z_tail);
+            anchor_tok, out_tok, out_parent, out_depth, out_anc, out_reach, log_z_tail, u_scale, c_scale, max_push);
     } else {
         df2_select_tree16_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(
             hp, unary, tok, pred_cb, succ_cb, rank, rows, max_nodes,
-            anchor_tok, out_tok, out_parent, out_depth, out_anc, out_reach, log_z_tail);
+            anchor_tok, out_tok, out_parent, out_depth, out_anc, out_reach, log_z_tail, u_scale, c_scale, max_push);
     }
     check("df2_select_tree16");
 }

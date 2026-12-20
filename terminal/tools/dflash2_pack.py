@@ -154,6 +154,8 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
 
     if cfg.get("hidden_size") == 2048 and dc.get("target_layer_ids") == [19, 23, 27, 31, 35]:
         src_label = "RadixArk/Qwen4-35B-A3B-Dflash2"
+    elif cfg.get("hidden_size") == 6656 and cfg.get("num_target_layers") == 52:
+        src_label = "meta-models/Muse-Glimmer-1.5-30B-assistant"
     else:
         src_label = "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744"
     meta = {

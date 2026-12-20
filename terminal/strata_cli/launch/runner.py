@@ -284,7 +284,7 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     if q36_kv is not None:
         if own_path_fit.kv_format(desc.get("kv")) != q36_kv:
             return False
-    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
+    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "muse-glimmer"):
         want_kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
         if desc.get("kv") not in (None, want_kv) and (s.context or 32768) > 8192:
             return False
@@ -294,7 +294,7 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     want_off = s.vision in ("off", "no")
     if want_off != (images == "off"):
         return False
-    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b") and s.vision in ("gpu", "cpu") and images != s.vision:
+    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "muse-glimmer") and s.vision in ("gpu", "cpu") and images != s.vision:
         return False
     return True
 
@@ -419,6 +419,29 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
     return cfg
 
 
+def apply_muse_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
+    """The Muse-Glimmer 1.5 30B part of apply_choices (strata-muse-glimmer: `--model FILE --ctx N --chunk N [--draft-pack FILE --draft-tree]`): this launch's context, and drafting off
+    (`--mtp off`, `--drafting off`) takes the drafter flags out; on or auto puts the DFlash2 pack in when one is found (muse_glimmer_family.find_draft_pack)."""
+    from strata_control import drafting as _drafting, muse_glimmer_family as MG
+    args = [str(a) for a in args]
+    if s.context:
+        if "--ctx" in args and args.index("--ctx") + 1 < len(args):
+            args[args.index("--ctx") + 1] = str(int(s.context))
+        else:
+            args += ["--ctx", str(int(s.context))]
+    off = s.mtp == "off" or _drafting.normalize(s.drafting) == "off"
+    if off:
+        args = MG.without_drafter(args)
+    elif "--draft-pack" not in args and "--model" in args[:-1]:
+        pack = MG.find_draft_pack(args[args.index("--model") + 1], getattr(s, "data_dir", None))
+        if pack is not None:
+            args += ["--draft-pack", str(pack), "--draft-tree"]
+    cfg["drafting"] = "dflash2" if "--draft-pack" in args else "off"
+    cfg.pop("mtp", None)
+    cfg["args"] = args
+    return cfg
+
+
 def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     """A copy of the installed run config with this launch's context, memory format and picture choice on its engine command, so the command
     the Advanced step shows is the one these choices run (the installed config only holds the choices it was installed with). Only the command
@@ -437,6 +460,8 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         else:
             args.extend([flag, value])
 
+    if s.family == "muse-glimmer" or str(cfg.get("arch") or "").lower() == "muse-glimmer":     # Muse-Glimmer 1.5 30B: --ctx, and the DFlash2 pack (--draft-pack FILE --draft-tree) unless drafting is off
+        return apply_muse_choices(cfg, args, s)
     if s.family in ("nemochonk",) or str(cfg.get("arch") or "").lower() == "nemochonk":     # NemoChonk-Nano-95B-A7B: --ctx (a pack: ncx, nemochonk_fit.PACK_ENGINE_FLAGS; a GGUF: the PR engine, --kv bf16|q8_0|q4_0), --dmtp5 FILE on opt-in, --vision FILE --vision-mode
         return apply_nemochonk_choices(cfg, args, s)
     if s.family in ("ling-3.2-air", "qwen4-35b-a3b") or str(cfg.get("arch") or "").lower() in ("ling32", "qwen4exp_q4_lite"):     # Ling-3.2-Air and Qwen4-35B-A3B: `--ctx`, and the Vision shard (`--vision FILE`, the encoder's `--vision-device`)
@@ -1000,7 +1025,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                  or exe_low.startswith("strata-ling32") or s.family == "ling-3.2-air")
     is_qwen4 = (cfg.get("arch") == "qwen4exp_q4_lite" or str(cfg.get("exe") or "").split("/")[0] == "component:strata-q4-lite" or s.family == "qwen4-35b-a3b")
     is_nemochonk = (cfg.get("arch") == "nemochonk" or cfg.get("exe") == "component:strata-nemochonk" or exe_low.startswith("strata-nemochonk") or s.family == "nemochonk")
-    is_native_strata = is_inkling or is_hy4 or is_ling32 or is_qwen4 or is_nemochonk
+    is_muse = (cfg.get("arch") == "muse-glimmer" or cfg.get("exe") == "component:strata-muse-glimmer" or exe_low.startswith("strata-muse-glimmer") or s.family == "muse-glimmer")
+    is_native_strata = is_inkling or is_hy4 or is_ling32 or is_qwen4 or is_nemochonk or is_muse
     drafting_off = _drafting.normalize(chosen if chosen is not None else cfg.get("drafting")) == "off"
     if is_inkling and isinstance(cfg.get("args"), list):
         if drafting_off:
@@ -1028,7 +1054,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 else:
                     raw_args += ["--kv", eff_kv]
                 cfg["args"] = raw_args
-    elif is_ling32 or is_qwen4 or is_nemochonk:
+    elif is_ling32 or is_qwen4 or is_nemochonk or is_muse:
         pass                                                 # NemoChonk: its own DMTP5 shard (--dmtp5 FILE, the config key nemochonk_dmtp5) is set below.  No Flash-Next draft layer, no Qwen drafter: Ling-3.2-Air's and Qwen4-35B-A3B's own MTP sidecar is the config key ling32_mtp / qwen4_mtp (set below), not --mtp
     elif s.mtp == "off" or drafting_off:                     # no draft layer for this launch (serve/server.py applies "mtp": false at every start)
         from strata_control import draft_layer              # --drafting off: the written file carries no --mtp either (it was left in before)
@@ -1195,6 +1221,11 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cargs_n += [_fl["mmproj"], str(vshard)]
                 cfg[_NF.VISION_CONFIG_KEY] = str(vshard)
         apply_nemochonk_choices(cfg, cargs_n, s)
+    if is_muse:                                              # Muse-Glimmer 1.5 30B: the context and the DFlash2 pack of this launch (apply_muse_choices); the reasoning effort is serve's (the chat template's level)
+        word = s.effort or s.thinking
+        if word in ("low", "medium", "high", "xhigh"):
+            cfg["reasoning_effort"] = word
+        apply_muse_choices(cfg, [str(a) for a in cfg.get("args") or []], s)
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
@@ -1510,6 +1541,12 @@ class Runner:
             self.emit("engine", f"Using local hy4-flash engine: {exe}", 100)
             return
         self.warn_wsl_amd()
+        if self.is_muse():
+            from strata_control import muse_glimmer_family
+            local = muse_glimmer_family.local_exe()
+            if local is not None:                            # a developer's own build (STRATA_MUSE_GLIMMER_EXE): setup writes it into the run config, no component is fetched
+                self.emit("engine", f"Using the Muse-Glimmer engine at {local} ({muse_glimmer_family.EXE_ENV}).", 100)
+                return
         shape = self.model_shape()
         if shape:                                            # a Qwen4 model of its own shape: its engine is a separate component (strata_control/shape_engine.py)
             self.ensure_shape_engine(shape)
@@ -1625,9 +1662,11 @@ class Runner:
 
     def model_shape(self) -> str | None:
         """The model shape whose own engine runs the chosen model (a feed model of a shape other than Flash-Next's: setup's FAMILIES entry has "shape"), or None."""
-        from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
+        from strata_control import hy4_family, inkling_family, ling32_family, muse_glimmer_family, nemochonk_family, qwen4_family
         if S.is_hy4_gguf(self.s):
             return None
+        if getattr(self.s, "family", None) == muse_glimmer_family.FAMILY:   # Muse-Glimmer 1.5 30B: its engine is strata-muse-glimmer (shape "muse_glimmer")
+            return muse_glimmer_family.SHAPE
         if getattr(self.s, "family", None) == nemochonk_family.FAMILY:   # Mistral 5 NemoChonk-Nano-95B-A7B: its engine is strata-nemochonk (shape "nemochonk")
             return nemochonk_family.SHAPE
         if getattr(self.s, "family", None) == qwen4_family.FAMILY:   # Qwen Qwen4-35B-A3B: the shape engine strata-q4-lite (shape "q4_lite", a compile of the Strata engine)
@@ -1665,6 +1704,10 @@ class Runner:
         from strata_control import nemochonk_family
         return self.s.family == nemochonk_family.FAMILY
 
+    def is_muse(self) -> bool:
+        """The chosen model is Muse-Glimmer 1.5 30B: the person's own GGUF on strata-muse-glimmer, one request at a time, the DFlash2 drafter pack when one is found, no pictures."""
+        return self.s.family == "muse-glimmer"
+
     def is_qwen4(self) -> bool:
         """The chosen model is Qwen Qwen4-35B-A3B: native .strata v1.2 files (Compact, Balanced, Ultra) on the shape engine strata-q4-lite, a PLE table, an MTP sidecar (Auto / On / Off), pictures."""
         from strata_control import qwen4_family
@@ -1672,7 +1715,7 @@ class Runner:
 
     def is_native_strata_family(self) -> bool:
         """A custom native .strata engine family (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air or Qwen4-35B-A3B): built-in drafter and Vision shard, no external GGUF pack or Qwen tuner."""
-        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_nemochonk() or self.is_qwen4()
+        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_nemochonk() or self.is_qwen4() or self.is_muse()
 
     def model_title(self) -> str | None:
         """The chosen model's title ("Q4 Lite Shape"), which the lines about its engine name instead of the geometry's name; None when the table has none."""
@@ -1685,6 +1728,7 @@ class Runner:
                      or (getattr(mod, "LING32_FAMILIES", None) or {}).get(self.s.family)
                      or (getattr(mod, "QWEN4_FAMILIES", None) or {}).get(self.s.family)
                      or (getattr(mod, "NEMOCHONK_FAMILIES", None) or {}).get(self.s.family)
+                     or (getattr(mod, "MUSE_GLIMMER_FAMILIES", None) or {}).get(self.s.family)
                      or {}).get("title")
             return title if isinstance(title, str) and title else None
         except Exception:                                    # noqa: BLE001
@@ -1808,6 +1852,8 @@ class Runner:
             row = pick_row(self.catalog.rows(), s)
             images = bool(row.images) if row is not None else False
             s.vision = ("on" if images else "off") if self.is_native_strata_family() else self.catalog.picture_default(images)
+        if self.is_muse():
+            s.vision = "off"                                                # the Muse-Glimmer engine reads no pictures
         if self.is_nemochonk() and self.nemochonk_on_mac():
             s.vision = "off"                                                # the frozen Mac engine reads no pictures: "pictures are not on the Mac yet"
         elif self.is_nemochonk() and s.vision in ("on", "yes"):
@@ -1967,6 +2013,8 @@ class Runner:
             args += ["--loop", str(s.loop)]                  # setup's Loop choice (on fetches the 0.15 GB file; off is the default)
         if mtp_word in ("on", "off") and (fam in modelstate.HELPER_FAMILIES or self.is_ling32() or self.is_qwen4() or self.is_nemochonk()):
             args += ["--mtp", mtp_word]                      # round 8, N3: "--mtp off" never reached setup, which then fetched the 5.2 GB draft layer (NemoChonk 0.2.35.1: the 1 GiB DMTP5 shard, on by default on big cards)
+        if self.is_muse() and (s.mtp == "off" or str(s.drafting or "").strip().lower() == "off"):
+            args += ["--mtp", "off"]                         # Muse-Glimmer: no DFlash2 pack in the run config
         if resolved == "dflash2" and fam in modelstate.HELPER_FAMILIES and mtp_word != "off":
             args += ["--drafter", "dflash2"]                 # one drafter per run: a new install fetches DFlash2's pack (below), not the MTP layer
         data = s.data_dir or self.existing_data_dir()
@@ -2664,7 +2712,7 @@ class Runner:
         data_dir = Path(s.data_dir) if s.data_dir else cat.data_dir()
         if s.model_path:
             model_dir = Path(s.model_path)
-        elif s.family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
+        elif s.family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "muse-glimmer"):
             model_dir = data_dir / "models" / s.family
         else:
             model_dir = data_dir / "models" / (fam.get("tag", "") + s.model)
@@ -2680,14 +2728,14 @@ class Runner:
                             model_dir = prev_dir
                 except Exception:                            # noqa: BLE001
                     pass
-        if model_dir.is_file() and s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
+        if model_dir.is_file() and s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "muse-glimmer"):
             model_dir = model_dir.parent
         try:
             backend = engine_component.detect_backend()[0]
         except Exception:                                    # noqa: BLE001
             backend = None
         pack_dir = data_dir / "packs" / tag.lower()
-        if s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
+        if s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "muse-glimmer"):
             files = adopt.model_files(model_dir, s.family or "", fam) if fam.get("feed") else adopt.find_shards(model_dir)   # a feed model can be one GGUF
             if backend == "sycl" and files and not (pack_dir / "experts.bin").exists() and not (
                     (pack_dir / "index.txt").exists() and (pack_dir / "tokenizer" / "vocab.json").exists()):
@@ -3995,7 +4043,10 @@ class Runner:
         engine, here = True, []
         try:
             shape = self.model_shape()
-            if shape:
+            from strata_control import muse_glimmer_family
+            if self.is_muse() and muse_glimmer_family.local_exe() is not None:
+                pass                                         # STRATA_MUSE_GLIMMER_EXE: the developer's own build is used, nothing is fetched
+            elif shape:
                 from strata_control import shape_engine
                 try:
                     found = shape_engine.find(shape, Path(self.components_dir) if self.components_dir else None, full=False, title=self.model_title())
@@ -4399,6 +4450,12 @@ class Runner:
             return self.intel_qwen4_plan_line() or "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if self.is_ling32():
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
+        if self.is_muse():                                   # Muse-Glimmer: the DFlash2 pack when one is found (muse_glimmer_family.find_draft_pack); nothing is downloaded
+            from strata_control import muse_glimmer_family as MG
+            if self.s.mtp == "off" or str(self.s.drafting or "").strip().lower() == "off":
+                return "Drafting: off"
+            pack = MG.find_draft_pack(self.s.model_path, self.s.data_dir) if self.s.model_path else None
+            return f"Drafting: DFlash2 ({pack.name})" if pack is not None else "Drafting: off (" + MG.NO_PACK_NOTE + ")"
         if self.is_nemochonk():                              # drafting (the DMTP5 shard): on by default across all verified winning classes (nemochonk_family.default_dmtp5)
             mtp_choice = S.nemochonk_mtp_choice(self.s)
             if self.nemochonk_on_mac():                      # the Mac: ON by default (nemochonk_family.DEFAULT_DMTP5_METAL), --mtp off leaves it out

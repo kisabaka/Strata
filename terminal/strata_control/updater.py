@@ -1156,6 +1156,8 @@ def _config_component_id(source) -> str:
         return "strata-ling32"
     if exe_base.startswith("strata-nemochonk"):
         return "strata-nemochonk"
+    if exe_base.startswith("strata-muse-glimmer"):
+        return "strata-muse-glimmer"
     arch = str(cfg.get("arch") or "").strip().lower()
     if arch in ("hy4flash", "hy4"):
         return "strata-hy4"
@@ -1165,6 +1167,8 @@ def _config_component_id(source) -> str:
         return "strata-ling32"
     if arch == "nemochonk":
         return "strata-nemochonk"
+    if arch == "muse-glimmer":                           # Muse-Glimmer 1.5 30B (strata_control/muse_glimmer_family.py COMPONENT)
+        return "strata-muse-glimmer"
     if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
         return "strata-q4-lite"
     args = cfg.get("args")

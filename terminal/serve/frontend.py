@@ -68,6 +68,7 @@ class ChatTemplate:
         from serve import toolformat as _toolformat
         self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
         self._is_nemochonk = _toolformat.tool_format(self.source) == "nemochonk"  # NemoChonk-Nano-95B-A7B (serve/nemochonk_dialect.py): Tekken v15, `[TOOL_CALLS]NAME[ARGS]{json}`
+        self._is_muse = _toolformat.tool_format(self.source) == "muse-glimmer"   # Muse-Glimmer 1.5 (serve/muse_glimmer_dialect.py): `to=RECIPIENT<|message|>` messages, `<atem:function_calls>`
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         template_source = self.source
@@ -99,6 +100,12 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        if self._is_muse:                                        # `reasoning_effort` always one of the template's four levels, `bos_token`, tool results named
+            from serve import muse_glimmer_dialect
+            kwargs = muse_glimmer_dialect.template_kwargs(kwargs)
+            messages = muse_glimmer_dialect.prepare_messages(messages)
+            text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+            return muse_glimmer_dialect.finish_prompt(text, messages, kwargs, add_generation_prompt)
         if self._is_nemochonk:                                   # `reasoning_effort` is always passed (low / high / max, or None), with the two control texts the template writes
             from serve import nemochonk_dialect
             schema = (kwargs or {}).get("json_schema")
@@ -178,6 +185,20 @@ class ChatTemplate:
                     "supports_tool_calls": ling_calls(1),
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": ling_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        if self._is_muse:                        # Muse-Glimmer 1.5: one `to=NAME<|message|><atem:function_calls>` message per call, `<|start|>tool NAME` per result
+            def muse_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
+                messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f'<atem:invoke name="strata_caps_call_{i}">\n<atem:parameter name="arg">strata_caps_arg_{i}</atem:parameter>' in prompt
+                           and f'<|start|>tool strata_caps_call_{i}<|message|><tool_output name="strata_caps_call_{i}">\nstrata_caps_result_{i}\n</tool_output>' in prompt
+                           for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "<atem:function_calls>")),
+                    "supports_tool_calls": muse_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": muse_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         if self._is_nemochonk:                   # NemoChonk-Nano-95B-A7B: `[TOOL_CALLS]NAME[ARGS]{json}` per call, `[TOOL_RESULTS]..[/TOOL_RESULTS]` per result
             def nemochonk_calls(count):
@@ -266,6 +287,10 @@ def use_family(family: str | None) -> None:
         from serve import qwen4_dialect
         EFFORT.update(qwen4_dialect.EFFORT)
         return
+    if family == "muse-glimmer":                             # Muse-Glimmer 1.5: low / medium / high / xhigh (max is xhigh), none is an empty reasoning message
+        from serve import muse_glimmer_dialect
+        EFFORT.update({k: v for k, v in muse_glimmer_dialect.EFFORT.items()})
+        return
     if family == "nemochonk":                                # NemoChonk-Nano-95B-A7B: low / high / max (medium is high), none leaves the settings block out
         from strata_control import nemochonk_family
         EFFORT.update({k: v for k, v in nemochonk_family.REASONING_ALIASES.items() if k not in ("on", "true", "no")})
@@ -289,6 +314,9 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "qwen4":
         from serve import qwen4_dialect
         return qwen4_dialect.effort_kwargs(value)
+    if _FAMILY == "muse-glimmer":
+        from serve import muse_glimmer_dialect
+        return muse_glimmer_dialect.effort_kwargs(value)
     if _FAMILY == "nemochonk":
         key = str(value).strip().lower()
         if key not in EFFORT:
@@ -321,6 +349,9 @@ def thinking_enabled(kwargs: dict) -> bool:
     if _FAMILY == "qwen4":                                   # the generation prompt ends inside <think> unless thinking is off (serve/qwen4_dialect.py)
         from serve import qwen4_dialect
         return qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
+    if _FAMILY == "muse-glimmer":                            # none: the prompt holds an empty reasoning message (serve/muse_glimmer_dialect.py)
+        from serve import muse_glimmer_dialect
+        return muse_glimmer_dialect.wants_thinking(kwargs)
     if _FAMILY == "nemochonk":                               # no [MODEL_SETTINGS] block (and the empty thinking in the prompt) is thinking off
         from serve import nemochonk_dialect
         return nemochonk_dialect.wants_thinking(kwargs)
@@ -3485,6 +3516,50 @@ class InklingOutputParser(JsonOutputParser):
         return out + super().finish(reason)
 
 
+class MuseOutputParser(JsonOutputParser):
+    """The parser for Muse-Glimmer 1.5: serve/muse_glimmer_dialect.py splits the reply's messages into reasoning (`to=self`) and content (`to=user`, `to=commentary`) and writes each tool call
+    message as `<tool_call>{json}</tool_call>`, typed by the declared tools.  The reply starts in the content state: the model picks its message's recipient itself.  Every feed reaches
+    OutputParser.feed, empty ones too (see NemochonkOutputParser)."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import muse_glimmer_dialect
+        self._dialect = muse_glimmer_dialect.MuseDialect(tools)
+        self.wrap_up = muse_glimmer_dialect.WRAP_UP
+        self.wrap_up_short = muse_glimmer_dialect.WRAP_UP_SHORT
+
+    @property
+    def reasoning_now(self) -> bool:
+        return self._dialect.in_think
+
+    @property
+    def clean(self) -> bool:
+        """Nothing held in the base parser, no half tag in the dialect, and between messages or inside a text or reasoning one."""
+        return super().clean and not self._dialect.buf and self._dialect.state in ("text", "think", "idle")
+
+    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+        out: list[Event] = []
+        saw = False
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                out.append(Event("reasoning", chunk))
+            else:
+                saw = True
+                out.extend(super().feed(chunk))
+        if not saw:
+            out.extend(super().feed(""))
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._dispatch(self._dialect.feed_channels(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
+        return out + super().finish(reason)
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
     the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
@@ -3497,6 +3572,8 @@ def parser_for_template(source: str | None):
         return Ling32OutputParser
     if kind == "nemochonk":
         return NemochonkOutputParser
+    if kind == "muse-glimmer":
+        return MuseOutputParser
     if kind == "inkling2":
         return InklingOutputParser
     return JsonOutputParser if kind == "json" else OutputParser

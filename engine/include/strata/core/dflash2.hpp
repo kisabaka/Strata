@@ -65,6 +65,11 @@ public:
     /// Tests: an embedding callback and a head given as raw rows of `head_type` (a native_mmvq type).
     using EmbedFn = std::function<void(const int32_t* tokens_dev, int n, float* out, cudaStream_t)>;
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
+    /// Optional, after bind_raw with an empty vocabulary: the head as a callback, logits [rows][head_rows] (FP32) from the
+    /// drafter's normed rows x [rows][n_embd] (FP32) on the drafter's stream (it may be captured into a graph). Replaces
+    /// native_mmvq over head_w; the drafts can differ, the tokens the target keeps cannot.
+    using HeadFn = std::function<void(const float* x, int rows, float* logits, cudaStream_t)>;
+    void set_head_fn(HeadFn f) { head_fn_ = std::move(f); }
 
     /// Batch slots and layer splits.  A slot's drafter shares this one's immutable pack, embedding callback and draft head (same card) and owns only
     /// its ring, buffers, streams and graphs (about 100 MiB): `clone_alloc` after the parent's `load`, `clone_bind` after its `bind`, then `set_max_drafts` and `prepare` as for the parent.
@@ -198,6 +203,13 @@ public:
     /// R9700 Phase-2: enable zero-retrain Bayes-optimal T<=16 Tree16 selection inside the draft graph.
     void set_tree16_mode(bool on, bool tail_sink = true);
     bool tree16_mode() const { return tree16_mode_; }
+    /// The tree16 selector's edge score, u_scale * unary + c_scale * selector dot, and how many children an expanded
+    /// node offers (1..16). Defaults 1, 0.75, 4. Set before the first draft (the draft graphs bake them in).
+    void set_tree16_scoring(float u_scale, float c_scale, int max_push) {
+        tree_u_scale_ = u_scale;
+        tree_c_scale_ = c_scale;
+        tree_push_ = max_push;
+    }
     /// Populate `plan` (T<=16) from the most recent draft() / draft_block_only() when tree16_mode() is enabled.
     void last_tree16(strata::spec::TreePlan16& plan) const;
 
@@ -274,6 +286,7 @@ private:
 
     // target pieces
     EmbedFn embed_;
+    HeadFn head_fn_;
     const void* head_w_ = nullptr;
     int head_type_ = -1;
     int64_t n_dvocab_ = 0;
@@ -351,6 +364,9 @@ private:
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
     bool tree16_mode_ = false;
+    float tree_u_scale_ = 1.0f;
+    float tree_c_scale_ = 0.75f;
+    int tree_push_ = 4;
     bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
